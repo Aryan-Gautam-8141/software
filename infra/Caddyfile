@@ -1,0 +1,13 @@
+# VandeTrack Production Reverse Proxy (Automatic Let's Encrypt HTTPS + WSS)
+# Set DOMAIN=vandetrack.com (or your VPS domain) in .env and point A records for
+# app.<DOMAIN> and api.<DOMAIN> to your Cloud VPS Static Public IPv4.
+
+app.{$DOMAIN:vandetrack.com} {
+	encode gzip zstd
+	reverse_proxy web:3000
+}
+
+api.{$DOMAIN:vandetrack.com} {
+	encode gzip zstd
+	reverse_proxy api:4000
+}

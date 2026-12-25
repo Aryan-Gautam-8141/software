@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">VandeTrack</string>
+    <string name="title_activity_main">VandeTrack</string>
+    <string name="package_name">com.vandetrack.app</string>
+    <string name="custom_url_scheme">com.vandetrack.app</string>
+</resources>

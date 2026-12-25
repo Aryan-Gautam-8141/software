@@ -1,0 +1,16 @@
+{
+  "name": "VandeTrack — GPS & Fleet Management",
+  "short_name": "VandeTrack",
+  "description": "Live GPS Tracking, Alerts, Geofences, AIS-140 & Reseller Platform by VandeTrack",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6faf7",
+  "theme_color": "#0e7a3d",
+  "icons": [
+    {
+      "src": "/images/vandetrack-logo.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

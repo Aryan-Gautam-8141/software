@@ -1,0 +1,146 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* =====================================================================
+   Official VandeTrack Design Tokens (extracted from vandetrack.com)
+   ===================================================================== */
+:root {
+  --font-manrope: 'Manrope';
+  --font-space-grotesk: 'Space Grotesk';
+  --font-devanagari: 'Noto Sans Devanagari';
+  --vt-green: #0e7a3d;
+  --vt-green-2: #0a5c2e;
+  --vt-green-soft: #e8f5ee;
+  --vt-orange: #f2790d;
+  --vt-orange-2: #d9660a;
+  --vt-orange-soft: #fff1e3;
+  --vt-ink: #10201a;
+  --vt-muted: #5c6f64;
+  --vt-bg: #f6faf7;
+  --vt-card: #ffffff;
+  --vt-surface-2: #fbfdfc;
+  --vt-line: #e2ece5;
+  --vt-dark: #0b1f14;
+  --vt-kpi-blue: #1976d2;
+  --vt-shadow: 0 8px 24px rgba(16, 32, 26, 0.07);
+  --vt-shadow-lg: 0 20px 50px rgba(16, 32, 26, 0.14);
+}
+
+html.dark {
+  --vt-green: #1ea85a;
+  --vt-green-2: #158647;
+  --vt-green-soft: #123324;
+  --vt-orange: #f59132;
+  --vt-orange-2: #d9660a;
+  --vt-orange-soft: #33200d;
+  --vt-ink: #e9f2ec;
+  --vt-muted: #a3b8ab;
+  --vt-bg: #0c1310;
+  --vt-card: #151f1a;
+  --vt-surface-2: #1b2822;
+  --vt-line: #26362e;
+  --vt-dark: #070d0a;
+  --vt-kpi-blue: #60a5fa;
+  --vt-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+  --vt-shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  background-color: var(--vt-bg);
+  color: var(--vt-ink);
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+@layer components {
+  .vt-card {
+    background-color: var(--vt-card);
+    border: 1px solid var(--vt-line);
+    border-radius: 16px;
+    box-shadow: var(--vt-shadow);
+  }
+
+  .vt-kpi-tile {
+    background-color: var(--vt-card);
+    border: 1px solid var(--vt-line);
+    border-radius: 14px;
+    box-shadow: 0 4px 14px rgba(16, 32, 26, 0.05);
+  }
+
+  .vt-pill-input {
+    background-color: var(--vt-surface-2);
+    border: 1px solid var(--vt-line);
+    border-radius: 9999px;
+  }
+
+  .vt-pill-input:focus-within,
+  .vt-pill-input:focus {
+    outline: none;
+    border-color: var(--vt-green);
+    box-shadow: 0 0 0 3px var(--vt-green-soft);
+  }
+}
+
+/* Keyless OpenStreetMap dark mode styling (zero API key required!) */
+html.dark .vt-osm-dark .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(88%);
+}
+html.dark .leaflet-control-attribution {
+  background: rgba(12, 19, 16, 0.85) !important;
+  color: #a3b8ab !important;
+}
+html.dark .leaflet-control-attribution a {
+  color: #7fd6a4 !important;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Mobile bottom nav safe area */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Clean Leaflet map integration */
+.leaflet-container {
+  font-family: var(--font-manrope), sans-serif;
+  z-index: 1;
+  background: #e9f2ed;
+}
+html.dark .leaflet-container {
+  background: #101b16;
+}
+.leaflet-popup-content-wrapper {
+  background: var(--vt-card);
+  color: var(--vt-ink);
+  border-radius: 14px;
+  border: 1px solid var(--vt-line);
+  box-shadow: var(--vt-shadow-lg);
+}
+.leaflet-popup-tip {
+  background: var(--vt-card);
+}
+
+@keyframes vtPulse {
+  0% { transform: scale(0.75); opacity: 0.9; }
+  100% { transform: scale(1.65); opacity: 0; }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}

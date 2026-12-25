@@ -1,0 +1,133 @@
+import { io, type Socket } from 'socket.io-client';
+
+export const DEFAULT_LAN_API_URL = 'http://192.168.1.3:4000';
+const STORAGE_KEY = 'vt_api_url';
+const TOKEN_KEY = 'vt_auth_token';
+const USER_KEY = 'vt_auth_user';
+
+export interface AuthUser {
+  id: string;
+  tenantId: string;
+  email: string;
+  name: string;
+  roleId: string;
+  authorities: string[];
+}
+
+function isNativeApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } };
+  if (win.Capacitor?.isNativePlatform?.()) return true;
+  return (
+    window.location.protocol === 'capacitor:' ||
+    (window.location.hostname === 'localhost' && window.location.port === '')
+  );
+}
+
+export function getApiUrl(): string {
+  if (typeof window !== 'undefined') {
+    const saved = window.localStorage.getItem(STORAGE_KEY)?.trim();
+    if (saved) return saved.replace(/\/+$/, '');
+    if (isNativeApp()) {
+      return (process.env.NEXT_PUBLIC_API_URL || DEFAULT_LAN_API_URL).replace(/\/+$/, '');
+    }
+    if (
+      window.location.hostname &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '127.0.0.1'
+    ) {
+      return `${window.location.protocol}//${window.location.hostname}:4000`;
+    }
+  }
+  return (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000').replace(/\/+$/, '');
+}
+
+export function setApiUrl(url: string) {
+  if (typeof window === 'undefined') return;
+  const clean = url.trim().replace(/\/+$/, '');
+  if (!clean) {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } else {
+    window.localStorage.setItem(STORAGE_KEY, clean);
+  }
+}
+
+export function getAuthToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  return window.localStorage.getItem(TOKEN_KEY);
+}
+
+export function getStoredUser(): AuthUser | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(USER_KEY);
+    return raw ? (JSON.parse(raw) as AuthUser) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthSession(token: string | null, user: AuthUser | null) {
+  if (typeof window === 'undefined') return;
+  if (token && user) {
+    window.localStorage.setItem(TOKEN_KEY, token);
+    window.localStorage.setItem(USER_KEY, JSON.stringify(user));
+  } else {
+    window.localStorage.removeItem(TOKEN_KEY);
+    window.localStorage.removeItem(USER_KEY);
+  }
+}
+
+export function getIsOfflineDemo(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.localStorage.getItem('vt_force_offline') === '1';
+}
+
+export function setForceOffline(offline: boolean) {
+  if (typeof window === 'undefined') return;
+  if (offline) window.localStorage.setItem('vt_force_offline', '1');
+  else window.localStorage.removeItem('vt_force_offline');
+}
+
+export const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+
+export async function apiFetch<T>(path: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const token = getAuthToken();
+  try {
+    const res = await fetch(`${getApiUrl()}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(init?.headers || {}),
+      },
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      if (res.status === 401 && path !== '/api/auth/login') {
+        setAuthSession(null, null);
+      }
+      const err = new Error(errBody.error || `Request failed (${res.status})`) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function connectSocket(): Socket {
+  const token = getAuthToken();
+  return io(getApiUrl(), {
+    auth: token ? { token } : undefined,
+    transports: ['websocket', 'polling'],
+    reconnectionAttempts: 5,
+    reconnectionDelay: 2000,
+    timeout: 5000,
+  });
+}
