@@ -49,7 +49,7 @@ export async function createRazorpayOrder(amountInr: number, receipt: string) {
   if (!config.razorpayKeyId || !config.razorpayKeySecret) {
     return {
       mode: 'DRY_RUN' as const,
-      orderId: `order_dry_${Date.now()}`,
+      orderId: `order_dry_${crypto.randomUUID().slice(0, 12)}`,
       amountPaise,
       currency: 'INR',
       receipt,
@@ -74,6 +74,52 @@ export async function createRazorpayOrder(amountInr: number, receipt: string) {
     receipt: json.receipt,
     keyId: config.razorpayKeyId,
   };
+}
+
+/** Server-to-server payment lookup so credits NEVER trust client-supplied amountInr */
+export async function fetchRazorpayPayment(paymentId: string): Promise<
+  | { mode: 'DRY_RUN'; note: string }
+  | { mode: 'LIVE'; ok: true; paymentId: string; orderId: string; status: string; amountInr: number; currency: string }
+  | { mode: 'LIVE'; ok: false; error: string }
+> {
+  if (!config.razorpayKeyId || !config.razorpayKeySecret) {
+    return {
+      mode: 'DRY_RUN',
+      note: 'Razorpay live keys are not configured; cannot verify captured amount server-to-server.',
+    };
+  }
+  const auth = Buffer.from(`${config.razorpayKeyId}:${config.razorpayKeySecret}`).toString('base64');
+  try {
+    const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+      method: 'GET',
+      headers: { Authorization: `Basic ${auth}` },
+    });
+    if (!res.ok) {
+      return { mode: 'LIVE', ok: false, error: `Razorpay payment fetch failed (HTTP ${res.status})` };
+    }
+    const json = (await res.json()) as {
+      id: string;
+      order_id: string;
+      status: string;
+      amount: number;
+      currency: string;
+    };
+    return {
+      mode: 'LIVE',
+      ok: true,
+      paymentId: json.id,
+      orderId: json.order_id,
+      status: json.status,
+      amountInr: Number((Number(json.amount || 0) / 100).toFixed(2)),
+      currency: json.currency,
+    };
+  } catch (err) {
+    return {
+      mode: 'LIVE',
+      ok: false,
+      error: err instanceof Error ? err.message : 'Razorpay verification request failed',
+    };
+  }
 }
 
 /** Pluggable VAHAN RC lookup adapter */
@@ -231,16 +277,18 @@ export async function fanOutOutboundWebhooks(
   );
 }
 
-/** Phase 3 EV/BMS, Cold-Chain, Fuel & Cost-per-km analytics summary */
+/** Phase 3 EV/BMS, Cold-Chain, Fuel & Cost-per-km analytics summary (strictly pure math) */
 export function buildPhase3Analytics(state: AppState) {
   const evVehicles = state.vehicles.filter((v) => v.category === 'EV' || typeof v.telemetry.socPct === 'number');
+  const fuelVehicles = state.vehicles.filter((v) => v.category !== 'EV');
   const coldChainVehicles = state.vehicles.filter((v) => typeof v.telemetry.tempC === 'number' && v.category === 'TEMP_VAN');
   const totalTodayKm = state.vehicles.reduce((s, v) => s + v.todayKm, 0);
-  const totalFuelConsumedL = state.vehicles.reduce((s, v) => s + v.fuelConsumedL, 0);
-  const totalFuelTheftL = state.vehicles.reduce((s, v) => s + v.fuelTheftL, 0);
+  const totalFuelConsumedL = fuelVehicles.reduce((s, v) => s + v.fuelConsumedL, 0);
+  const totalFuelFillL = fuelVehicles.reduce((s, v) => s + v.fuelFillL, 0);
+  const totalFuelTheftL = fuelVehicles.reduce((s, v) => s + v.fuelTheftL, 0);
   const totalExpensesInr = state.expenses.reduce((s, e) => s + e.amountInr, 0);
   const totalTollsInr = state.tolls.reduce((s, t) => s + t.amountInr, 0);
-  const operatingCostInr = totalExpensesInr + totalTollsInr;
+  const operatingCostInr = Number((totalExpensesInr + totalTollsInr).toFixed(2));
 
   return {
     ev: {
@@ -271,12 +319,16 @@ export function buildPhase3Analytics(state: AppState) {
     },
     fuel: {
       consumedL: Number(totalFuelConsumedL.toFixed(1)),
-      fillL: Number(state.vehicles.reduce((s, v) => s + v.fuelFillL, 0).toFixed(1)),
+      fillL: Number(totalFuelFillL.toFixed(1)),
       theftDropL: Number(totalFuelTheftL.toFixed(1)),
+      avgMileageKmpl:
+        totalFuelConsumedL >= 0.5
+          ? Number((fuelVehicles.reduce((s, v) => s + v.todayKm, 0) / totalFuelConsumedL).toFixed(1))
+          : 0,
     },
     cost: {
-      totalExpensesInr,
-      totalTollsInr,
+      totalExpensesInr: Number(totalExpensesInr.toFixed(2)),
+      totalTollsInr: Number(totalTollsInr.toFixed(2)),
       operatingCostInr,
       totalTodayKm: Number(totalTodayKm.toFixed(1)),
       costPerKmInr: totalTodayKm > 0 ? Number((operatingCostInr / totalTodayKm).toFixed(2)) : 0,

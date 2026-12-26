@@ -3,7 +3,7 @@ import { Router } from 'express';
 import type { Server as SocketServer } from 'socket.io';
 import { config } from '../config.js';
 import { checkDatabaseHealth, state } from '../store/db.js';
-import { scheduleSaveState } from '../store/repository.js';
+import { flushStateSave, scheduleSaveState } from '../store/repository.js';
 import {
   canAccessTenant,
   createRateLimiter,
@@ -20,10 +20,12 @@ import {
   AlertRuleSchema,
   AnnouncementSchema,
   BulkImportVehiclesSchema,
+  BulkUpdateVehiclesSchema,
   CallInitiateSchema,
   ChangePasswordSchema,
   ChangePinSchema,
   CoinTransferSchema,
+  CreateTenantSchema,
   CreateVehicleSchema,
   DocumentSchema,
   DriverSchema,
@@ -39,13 +41,16 @@ import {
   OnboardDeviceSchema,
   OutboundWebhookSchema,
   PoiSchema,
+  PushTokenSchema,
   RazorpayOrderSchema,
   RazorpayVerifySchema,
   SarathiDlSchema,
+  ScheduledReportSchema,
   SimulatePacketSchema,
   ThemeUpdateSchema,
   TicketSchema,
   TollSchema,
+  UpdateAlertRuleSchema,
   UpdateDocumentSchema,
   UpdateDriverSchema,
   UpdateEnquirySchema,
@@ -61,10 +66,12 @@ import {
   WalletRechargeSchema,
 } from './schemas.js';
 import { ALERT_EVENT_TYPES, ALERT_TEMPLATE_TOKENS } from '../services/alerts.js';
+import { normalizeIndianPhone, phoneDigits10 } from '../utils/validation.js';
 import {
   buildLaunchPreflight,
   buildPhase3Analytics,
   createRazorpayOrder,
+  fetchRazorpayPayment,
   initiateExotelCall,
   lookupSarathiDl,
   lookupVahanRc,
@@ -77,6 +84,8 @@ import { computeDocumentStatus, runWatchdogPass } from '../services/scheduler.js
 import { fetchOsrmRoute, snapPointToRoad } from '../services/roadRouting.js';
 import { computeStatsFromHistory, DEFAULT_OVERSPEED_LIMIT_KMPH, getIstDateKey } from '../services/kpiMath.js';
 import { checkPgRlsReady } from '../store/pgRepository.js';
+import { getGeocoderCacheStats, reverseGeocodeCached } from '../services/geocoderCache.js';
+import { listPushTokenCount, registerPushToken } from '../services/notifications.js';
 import { buildGeofenceRelativeLabel, parseKmlCoordinates } from '../services/geo.js';
 import { REPORT_CATALOG, generateReportData, toCsv } from '../services/reports.js';
 import { ingestTelemetry } from '../services/telemetryPipeline.js';
@@ -449,7 +458,7 @@ export function createApiRouter(io: SocketServer) {
       callLogs: state.callLogs.filter((cl) => (cl.tenantId ? allowed.has(cl.tenantId) : isRoot)),
       announcements: state.announcements,
       roles: state.roles,
-      scheduledReports: state.scheduledReports,
+      scheduledReports: state.scheduledReports.filter((sr) => (sr.tenantId ? allowed.has(sr.tenantId) : isRoot)),
       reportCatalog: REPORT_CATALOG,
       commandLogs: scopedCmdLogs,
     });
@@ -492,12 +501,15 @@ export function createApiRouter(io: SocketServer) {
     if (state.vehicles.some((v) => v.regNumber.toUpperCase() === regNorm)) {
       return res.status(409).json({ error: `Vehicle ${regNorm} is already registered.` });
     }
+    if (state.vehicles.some((v) => v.simNumber.replace(/\D/g, '') === b.simNumber)) {
+      return res.status(409).json({ error: `SIM number ${b.simNumber} is already assigned to another vehicle.` });
+    }
 
     const nowIso = new Date().toISOString();
     const isAis140 = Boolean(b.isAis140 ?? (b.protocol === 'AIS140'));
     const hasCoords = typeof b.lat === 'number' && typeof b.lng === 'number';
     const newVehicle: Vehicle = {
-      id: `veh-${Date.now()}`,
+      id: `veh-${crypto.randomUUID().slice(0, 12)}`,
       tenantId: targetTenantId,
       regNumber: regNorm,
       alias: b.alias || regNorm,
@@ -536,7 +548,7 @@ export function createApiRouter(io: SocketServer) {
       safeParking: { enabled: false, scheduleEnabled: false, start: '22:00', end: '06:00' },
       immobilized: false,
       planTerm: b.planTerm || 'YEARLY',
-      planExpiry: new Date(Date.now() + 365 * 86400 * 1000).toISOString().slice(0, 10),
+      planExpiry: b.planExpiry || getIstDateKey(new Date(Date.now() + 365 * 86400 * 1000).toISOString()),
       telemetry: {
         lat: hasCoords ? b.lat! : 0,
         lng: hasCoords ? b.lng! : 0,
@@ -550,11 +562,12 @@ export function createApiRouter(io: SocketServer) {
         batteryPct: 0,
         satellites: 0,
         fuelLiters: 0,
-        fuelCapacity: 0,
+        fuelCapacity: b.fuelCapacity ?? 0,
         recordedAt: nowIso,
         address: b.address || 'Awaiting first GPS fix',
       },
       playbackHistory: [],
+      ...(b.attributes && Object.keys(b.attributes).length > 0 ? { attributes: b.attributes } : {}),
     };
     state.vehicles.unshift(newVehicle);
     // Remove from unregistered queue if present
@@ -567,6 +580,34 @@ export function createApiRouter(io: SocketServer) {
     res.status(201).json(newVehicle);
   });
 
+  // Bulk Vehicle Group / Plan / Status Update (must be registered BEFORE /vehicles/:id!)
+  router.patch('/vehicles/bulk-update', requireAuth, (req, res) => {
+    const parsed = BulkUpdateVehiclesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bulk update payload' });
+    }
+    const { vehicleIds, groupName, planTerm, planExpiry, status, isAis140 } = parsed.data;
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    let updatedCount = 0;
+    const skipped: string[] = [];
+    for (const id of vehicleIds) {
+      const v = state.vehicles.find((item) => item.id === id);
+      if (!v || !allowed.has(v.tenantId)) {
+        skipped.push(id);
+        continue;
+      }
+      if (groupName !== undefined) v.groupName = groupName;
+      if (planTerm !== undefined) v.planTerm = planTerm;
+      if (planExpiry !== undefined) v.planExpiry = planExpiry;
+      if (status !== undefined) v.status = status;
+      if (isAis140 !== undefined) v.isAis140 = isAis140;
+      emitToTenant(io, v.tenantId, 'vehicle:updated', v);
+      updatedCount += 1;
+    }
+    if (updatedCount > 0) flushStateSave(state);
+    res.json({ ok: true, updatedCount, skipped });
+  });
+
   router.patch('/vehicles/:id', requireAuth, (req, res) => {
     const v = state.vehicles.find((item) => item.id === req.params.id);
     if (!v) return res.status(404).json({ error: 'Vehicle not found' });
@@ -576,6 +617,12 @@ export function createApiRouter(io: SocketServer) {
     const parsed = UpdateVehicleSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update payload' });
+    }
+    if (
+      parsed.data.simNumber !== undefined &&
+      state.vehicles.some((other) => other.id !== v.id && other.simNumber.replace(/\D/g, '') === parsed.data.simNumber)
+    ) {
+      return res.status(409).json({ error: `SIM number ${parsed.data.simNumber} is already assigned to another vehicle.` });
     }
     Object.assign(v, parsed.data);
     scheduleSaveState(state);
@@ -628,10 +675,14 @@ export function createApiRouter(io: SocketServer) {
         errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'Duplicate vehicle number' });
         return;
       }
+      if (state.vehicles.some((v) => v.simNumber.replace(/\D/g, '') === b.simNumber)) {
+        errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'Duplicate SIM number' });
+        return;
+      }
       const isAis140 = Boolean(b.isAis140 ?? (b.protocol === 'AIS140'));
       const hasCoords = typeof b.lat === 'number' && typeof b.lng === 'number';
       const newVehicle: Vehicle = {
-        id: `veh-${Date.now()}-${idx}`,
+        id: `veh-${crypto.randomUUID().slice(0, 12)}`,
         tenantId: targetTenantId,
         regNumber: regNorm,
         alias: b.alias || regNorm,
@@ -703,6 +754,39 @@ export function createApiRouter(io: SocketServer) {
     res.status(201).json({ importedCount: imported.length, errorCount: errors.length, imported, errors });
   });
 
+  // Mobile Push Token Registration (FCM / Capacitor)
+  router.post('/devices/push-token', requireAuth, (req, res) => {
+    const parsed = PushTokenSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid push token payload' });
+    }
+    const meta = registerPushToken({
+      token: parsed.data.token,
+      platform: parsed.data.platform,
+      tenantId: req.auth!.tenantId || 't-root',
+      userId: req.auth!.sub,
+    });
+    res.status(201).json({ ok: true, registeredCount: meta.count });
+  });
+
+  // Grid-cached Reverse Geocoding (~100m resolution) & Cache Stats
+  router.get('/geo/reverse', requireAuth, async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      return res.status(400).json({ error: 'Valid lat/lng query parameters required.' });
+    }
+    const result = await reverseGeocodeCached(lat, lng);
+    res.json({ lat, lng, ...result });
+  });
+
+  router.get('/geo/cache-stats', requireAuth, (req, res) => {
+    res.json({
+      ...getGeocoderCacheStats(),
+      pushTokensRegistered: listPushTokenCount(req.auth?.tenantId),
+    });
+  });
+
   // ---------------- Drivers, Document Vault, Tolls & Expenses CRUD (Tenant-Scoped) ----------------
   const isValidDateOnly = (value: string): boolean => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -755,8 +839,13 @@ export function createApiRouter(io: SocketServer) {
       return res.status(400).json({ error: 'License expiry must be a valid calendar date (YYYY-MM-DD).' });
     }
     const dlNorm = b.licenseNumber.toUpperCase().trim();
-    if (state.drivers.some((d) => d.licenseNumber.toUpperCase().trim() === dlNorm)) {
+    const dlCompact = dlNorm.replace(/[\s\-/]/g, '');
+    if (state.drivers.some((d) => d.licenseNumber.toUpperCase().replace(/[\s\-/]/g, '') === dlCompact)) {
       return res.status(409).json({ error: `Driver with license number ${dlNorm} already exists.` });
+    }
+    const ph10 = phoneDigits10(b.phone);
+    if (state.drivers.some((d) => phoneDigits10(d.phone) === ph10)) {
+      return res.status(409).json({ error: `Driver with phone number ${b.phone} already exists.` });
     }
     const assignedVehicleId = b.assignedVehicleId?.trim() || undefined;
     let ownerTenantId = req.auth!.tenantId || 't-cli-1';
@@ -785,7 +874,7 @@ export function createApiRouter(io: SocketServer) {
     };
     state.drivers.unshift(drv);
     if (assignedVehicleId) assignDriverToVehicle(drv, assignedVehicleId);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(drv);
   });
 
@@ -805,10 +894,17 @@ export function createApiRouter(io: SocketServer) {
     }
     if (b.licenseNumber !== undefined) {
       const dlNorm = b.licenseNumber.toUpperCase().trim();
-      if (state.drivers.some((d) => d.id !== drv.id && d.licenseNumber.toUpperCase().trim() === dlNorm)) {
+      const dlCompact = dlNorm.replace(/[\s\-/]/g, '');
+      if (state.drivers.some((d) => d.id !== drv.id && d.licenseNumber.toUpperCase().replace(/[\s\-/]/g, '') === dlCompact)) {
         return res.status(409).json({ error: `Driver with license number ${dlNorm} already exists.` });
       }
       drv.licenseNumber = dlNorm;
+    }
+    if (b.phone !== undefined) {
+      const ph10 = phoneDigits10(b.phone);
+      if (state.drivers.some((d) => d.id !== drv.id && phoneDigits10(d.phone) === ph10)) {
+        return res.status(409).json({ error: `Driver with phone number ${b.phone} already exists.` });
+      }
     }
     if (b.assignedVehicleId !== undefined) {
       const nextVehId = b.assignedVehicleId ? b.assignedVehicleId.trim() : undefined;
@@ -829,7 +925,7 @@ export function createApiRouter(io: SocketServer) {
     if (b.assignedVehicleId !== undefined || b.name !== undefined || b.phone !== undefined) {
       assignDriverToVehicle(drv, drv.assignedVehicleId);
     }
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json(drv);
   });
 
@@ -841,7 +937,7 @@ export function createApiRouter(io: SocketServer) {
     }
     clearVehicleDriverRefs(drv.id);
     state.drivers = state.drivers.filter((d) => d.id !== req.params.id);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true });
   });
 
@@ -1137,7 +1233,7 @@ export function createApiRouter(io: SocketServer) {
     try {
       const order = await createRazorpayOrder(
         parsed.data.amountInr,
-        parsed.data.receipt || `vt_${Date.now()}`
+        parsed.data.receipt || `vt_${crypto.randomUUID().slice(0, 12)}`
       );
       res.status(201).json(order);
     } catch (err) {
@@ -1145,7 +1241,7 @@ export function createApiRouter(io: SocketServer) {
     }
   });
 
-  router.post('/payments/razorpay/verify', requireAuth, (req, res) => {
+  router.post('/payments/razorpay/verify', requireAuth, requireAuthority('COIN_BANKING_AUTHORITY'), async (req, res) => {
     const parsed = RazorpayVerifySchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid signature payload' });
@@ -1154,22 +1250,51 @@ export function createApiRouter(io: SocketServer) {
     if (!ok) {
       return res.status(400).json({ error: 'Invalid Razorpay payment signature.' });
     }
-    if (parsed.data.amountInr && parsed.data.amountInr > 0) {
-      const root = state.tenants[0];
-      root.alertWalletInr = Number((root.alertWalletInr + parsed.data.amountInr).toFixed(2));
-      state.coinTransactions.unshift({
-        id: `ctx-${Date.now()}`,
-        tenantId: root.id,
-        counterpartyName: `Razorpay ${parsed.data.paymentId}`,
-        walletKind: 'ALERT_INR',
-        txType: 'CREDIT',
-        amount: parsed.data.amountInr,
-        note: `Verified Razorpay order ${parsed.data.orderId}`,
-        createdAt: new Date().toISOString(),
-      });
-      scheduleSaveState(state);
+    const paymentKey = `Razorpay ${parsed.data.paymentId}`;
+    if (state.coinTransactions.some((t) => t.counterpartyName === paymentKey)) {
+      return res.status(409).json({ error: 'Payment ID has already been verified and credited.' });
     }
-    res.json({ ok: true, verified: true, alertWalletInr: state.tenants[0]?.alertWalletInr });
+    // Always verify captured amount & status server-to-server — NEVER trust client amountInr!
+    const fetched = await fetchRazorpayPayment(parsed.data.paymentId);
+    if (fetched.mode === 'DRY_RUN') {
+      return res.status(503).json({
+        mode: 'DRY_RUN',
+        error: fetched.note,
+        verified: false,
+      });
+    }
+    if (!fetched.ok) {
+      return res.status(502).json({ error: fetched.error });
+    }
+    if (fetched.orderId !== parsed.data.orderId) {
+      return res.status(400).json({ error: 'Razorpay payment does not match the provided orderId.' });
+    }
+    if (fetched.status !== 'captured') {
+      return res.status(409).json({ error: `Payment is not captured yet (status: ${fetched.status}).` });
+    }
+    if (fetched.currency !== 'INR' || fetched.amountInr <= 0) {
+      return res.status(400).json({ error: `Unsupported payment currency or amount (${fetched.currency} ${fetched.amountInr}).` });
+    }
+    const targetTenantId = req.auth!.tenantId || state.tenants[0]?.id;
+    const walletOwner = state.tenants.find((t) => t.id === targetTenantId) || state.tenants[0];
+    walletOwner.alertWalletInr = Number((walletOwner.alertWalletInr + fetched.amountInr).toFixed(2));
+    state.coinTransactions.unshift({
+      id: `ctx-${crypto.randomUUID().slice(0, 12)}`,
+      tenantId: walletOwner.id,
+      counterpartyName: paymentKey,
+      walletKind: 'ALERT_INR',
+      txType: 'CREDIT',
+      amount: fetched.amountInr,
+      note: `Server-verified Razorpay order ${fetched.orderId} (${fetched.currency})`,
+      createdAt: new Date().toISOString(),
+    });
+    flushStateSave(state);
+    res.json({
+      ok: true,
+      verified: true,
+      amountInr: fetched.amountInr,
+      alertWalletInr: walletOwner.alertWalletInr,
+    });
   });
 
   router.post('/webhooks/razorpay', (req, res) => {
@@ -1227,7 +1352,7 @@ export function createApiRouter(io: SocketServer) {
     }
     const secret = parsed.data.secret || crypto.randomBytes(16).toString('hex');
     const hook = {
-      id: `wh-${Date.now()}`,
+      id: `wh-${crypto.randomUUID().slice(0, 12)}`,
       tenantId: req.auth!.tenantId || 't-root',
       name: parsed.data.name,
       url: parsed.data.url,
@@ -1330,7 +1455,7 @@ export function createApiRouter(io: SocketServer) {
 
     if (lock && v.telemetry.speedKmph >= config.immobilizerMaxSpeedKmph) {
       const log = {
-        id: `cmd-${Date.now()}`,
+        id: `cmd-${crypto.randomUUID().slice(0, 12)}`,
         vehicleId: v.id,
         regNumber: v.regNumber,
         command: 'ENGINE_STOP',
@@ -1340,6 +1465,7 @@ export function createApiRouter(io: SocketServer) {
         createdAt: new Date().toISOString(),
       };
       state.commandLogs.unshift(log);
+      if (state.commandLogs.length > 500) state.commandLogs.length = 500;
       scheduleSaveState(state);
       return res.status(409).json({ error: log.detail, log });
     }
@@ -1359,7 +1485,7 @@ export function createApiRouter(io: SocketServer) {
     }
 
     const log = {
-      id: `cmd-${Date.now()}`,
+      id: `cmd-${crypto.randomUUID().slice(0, 12)}`,
       vehicleId: v.id,
       regNumber: v.regNumber,
       command: lock ? 'ENGINE_STOP' : 'ENGINE_RESUME',
@@ -1371,6 +1497,7 @@ export function createApiRouter(io: SocketServer) {
       createdAt: new Date().toISOString(),
     };
     state.commandLogs.unshift(log);
+    if (state.commandLogs.length > 500) state.commandLogs.length = 500;
 
     if (delivered) {
       v.immobilized = lock;
@@ -1400,7 +1527,7 @@ export function createApiRouter(io: SocketServer) {
     }
     const { enabled, scheduleEnabled, start, end } = req.body || {};
     const validTime = (val: unknown, fallback: string) =>
-      typeof val === 'string' && /^\d{2}:\d{2}$/.test(val) ? val : fallback;
+      typeof val === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(val) ? val : fallback;
     v.safeParking = {
       enabled: Boolean(enabled ?? v.safeParking.enabled),
       scheduleEnabled: Boolean(scheduleEnabled ?? v.safeParking.scheduleEnabled),
@@ -1429,7 +1556,13 @@ export function createApiRouter(io: SocketServer) {
       expiresAt: new Date(Date.now() + hours * 3600 * 1000).toISOString(),
       url: `${req.protocol}://${req.get('host')}/api/public/share/${token}`,
     };
+    const nowMs = Date.now();
+    state.shareLinks = state.shareLinks.filter((l) => {
+      const exp = new Date(l.expiresAt).getTime();
+      return Number.isFinite(exp) && exp > nowMs;
+    });
     state.shareLinks.unshift(link);
+    if (state.shareLinks.length > 500) state.shareLinks.length = 500;
     scheduleSaveState(state);
     res.status(201).json(link);
   });
@@ -1774,7 +1907,12 @@ export function createApiRouter(io: SocketServer) {
         updatedCount += 1;
       }
     }
-    if (updatedCount > 0) scheduleSaveState(state);
+    if (updatedCount > 0) {
+      flushStateSave(state);
+      for (const tid of allowed) {
+        emitToTenant(io, tid, 'alerts:bulk_ack', { status: parsed.data.status, category, ids: parsed.data.ids || null });
+      }
+    }
     res.json({ ok: true, updatedCount, status: parsed.data.status });
   });
 
@@ -1785,7 +1923,8 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Access denied for this alert.' });
     }
     alt.ackStatus = req.body?.status === 'RESOLVED' ? 'RESOLVED' : 'SEEN';
-    scheduleSaveState(state);
+    flushStateSave(state);
+    emitToTenant(io, alt.tenantId, 'alert:updated', alt);
     res.json(alt);
   });
 
@@ -1799,7 +1938,8 @@ export function createApiRouter(io: SocketServer) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid preferences' });
     }
     state.alertPreferences = { ...state.alertPreferences, ...parsed.data };
-    scheduleSaveState(state);
+    flushStateSave(state);
+    io.emit('alert_preferences:updated', state.alertPreferences);
     res.json(state.alertPreferences);
   });
 
@@ -1813,7 +1953,7 @@ export function createApiRouter(io: SocketServer) {
       return res.status(400).json({ error: 'Max threshold must be greater than or equal to min threshold.' });
     }
     const rule = {
-      id: `rule-${Date.now()}`,
+      id: `rule-${crypto.randomUUID().slice(0, 8)}`,
       tenantId: req.auth!.tenantId || 't-root',
       name: b.name,
       eventType: b.eventType,
@@ -1828,7 +1968,8 @@ export function createApiRouter(io: SocketServer) {
       enabled: true,
     };
     state.alertRules.unshift(rule);
-    scheduleSaveState(state);
+    flushStateSave(state);
+    emitToTenant(io, rule.tenantId, 'alert_rule:saved', rule);
     res.status(201).json(rule);
   });
 
@@ -1838,14 +1979,30 @@ export function createApiRouter(io: SocketServer) {
     if (!canAccessTenant(req.auth, rule.tenantId, state.tenants)) {
       return res.status(403).json({ error: 'Access denied for this alert rule.' });
     }
-    if (typeof req.body?.enabled === 'boolean') rule.enabled = req.body.enabled;
-    if (typeof req.body?.thresholdValue === 'number' && Number.isFinite(req.body.thresholdValue)) {
-      rule.thresholdValue = req.body.thresholdValue;
+    const parsed = UpdateAlertRuleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid alert rule update' });
     }
-    if (typeof req.body?.cooldownSeconds === 'number' && req.body.cooldownSeconds >= 10 && req.body.cooldownSeconds <= 86400) {
-      rule.cooldownSeconds = Math.round(req.body.cooldownSeconds);
+    const b = parsed.data;
+    const nextOp = b.conditionOp ?? rule.conditionOp;
+    const nextVal = b.thresholdValue ?? rule.thresholdValue;
+    const nextMax = b.thresholdMax === null ? undefined : (b.thresholdMax ?? rule.thresholdMax);
+    if (nextOp === 'RANGE' && typeof nextMax === 'number' && nextMax < nextVal) {
+      return res.status(400).json({ error: 'Max threshold must be greater than or equal to min threshold.' });
     }
-    scheduleSaveState(state);
+    if (b.name !== undefined) rule.name = b.name;
+    if (b.eventType !== undefined) rule.eventType = b.eventType;
+    rule.conditionOp = nextOp;
+    rule.thresholdValue = nextVal;
+    rule.thresholdMax = nextOp === 'RANGE' ? nextMax ?? nextVal : undefined;
+    if (b.geofenceFilter !== undefined) rule.geofenceFilter = b.geofenceFilter;
+    if (b.tripFilter !== undefined) rule.tripFilter = b.tripFilter;
+    if (b.channels !== undefined) rule.channels = b.channels;
+    if (b.cooldownSeconds !== undefined) rule.cooldownSeconds = b.cooldownSeconds;
+    if (b.messageTemplate !== undefined) rule.messageTemplate = b.messageTemplate;
+    if (b.enabled !== undefined) rule.enabled = b.enabled;
+    flushStateSave(state);
+    emitToTenant(io, rule.tenantId, 'alert_rule:saved', rule);
     res.json(rule);
   });
 
@@ -1856,7 +2013,8 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Access denied for this alert rule.' });
     }
     state.alertRules = state.alertRules.filter((r) => r.id !== req.params.id);
-    scheduleSaveState(state);
+    flushStateSave(state);
+    emitToTenant(io, rule.tenantId, 'alert_rule:deleted', { id: rule.id });
     res.json({ ok: true });
   });
 
@@ -1867,6 +2025,7 @@ export function createApiRouter(io: SocketServer) {
     const scopedVehicles = state.vehicles.filter((v) => allowed.has(v.tenantId));
     const scopedVehicleIds = new Set(scopedVehicles.map((v) => v.id));
     const scopedRegSet = new Set(scopedVehicles.map((v) => v.regNumber.toUpperCase()));
+    const isRoot = (req.auth?.authorities || []).includes('ALL_AUTHORITIES');
     const scopedState = {
       ...state,
       vehicles: scopedVehicles,
@@ -1881,6 +2040,8 @@ export function createApiRouter(io: SocketServer) {
       invoices: state.invoices.filter((i) => allowed.has(i.tenantId)),
       commandLogs: state.commandLogs.filter((c) => scopedVehicleIds.has(c.vehicleId)),
       jobSheets: state.jobSheets.filter((j) => allowed.has(j.tenantId)),
+      fitmentCertificates: state.fitmentCertificates.filter((fc) => (fc.tenantId ? allowed.has(fc.tenantId) : isRoot)),
+      tickets: state.tickets.filter((tk) => (tk.tenantId ? allowed.has(tk.tenantId) : isRoot)),
     };
     const data = generateReportData(
       scopedState,
@@ -1898,46 +2059,89 @@ export function createApiRouter(io: SocketServer) {
   });
 
   router.post('/scheduled-reports', requireAuth, (req, res) => {
-    const b = req.body || {};
-    const sendTime = /^\d{2}:\d{2}$/.test(String(b.sendTime || '')) ? String(b.sendTime) : '08:00';
-    const frequency = ['DAILY', 'WEEKLY', 'MONTHLY'].includes(b.frequency) ? b.frequency : 'DAILY';
-    const format = ['PDF', 'EXCEL', 'CSV'].includes(b.format) ? b.format : 'PDF';
+    const parsed = ScheduledReportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid scheduled report payload.' });
+    }
+    const b = parsed.data;
+    const tokens = b.recipients
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (tokens.length === 0) {
+      return res.status(400).json({ error: 'Provide at least one email or 10-digit WhatsApp number.' });
+    }
+    const normalizedTokens: string[] = [];
+    for (const tok of tokens) {
+      const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(tok);
+      const normPhone = normalizeIndianPhone(tok);
+      if (isEmail) {
+        normalizedTokens.push(tok.toLowerCase());
+      } else if (normPhone) {
+        normalizedTokens.push(normPhone);
+      } else {
+        return res.status(400).json({
+          error: `Invalid recipient "${tok}". Use a valid email address or 10-digit Indian mobile number.`,
+        });
+      }
+    }
     const item = {
-      id: `sr-${Date.now()}`,
-      reportKey: String(b.reportKey || 'daywise_distance').replace(/[^a-z0-9_-]/gi, ''),
-      title: String(b.title || 'Scheduled Fleet Digest').slice(0, 100),
-      frequency,
-      sendTime,
-      format,
-      channels: {
-        email: Boolean(b.channels?.email ?? true),
-        whatsapp: Boolean(b.channels?.whatsapp ?? false),
-      },
-      recipients: String(b.recipients || 'ops@vandetrack.com').slice(0, 160),
+      id: `sr-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId: req.auth!.tenantId || 't-root',
+      reportKey: b.reportKey,
+      title: b.title,
+      frequency: b.frequency,
+      sendTime: b.sendTime,
+      format: b.format,
+      channels: b.channels,
+      recipients: normalizedTokens.join(', '),
       enabled: true,
     };
     state.scheduledReports.unshift(item);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(item);
   });
 
   router.patch('/scheduled-reports/:id', requireAuth, (req, res) => {
     const sr = state.scheduledReports.find((item) => item.id === req.params.id);
     if (!sr) return res.status(404).json({ error: 'Scheduled report not found' });
+    const isRoot = (req.auth?.authorities || []).includes('ALL_AUTHORITIES');
+    if (sr.tenantId ? !canAccessTenant(req.auth, sr.tenantId, state.tenants) : !isRoot) {
+      return res.status(403).json({ error: 'Access denied for this scheduled report.' });
+    }
     if (typeof req.body?.enabled === 'boolean') sr.enabled = req.body.enabled;
-    if (typeof req.body?.sendTime === 'string' && /^\d{2}:\d{2}$/.test(req.body.sendTime)) {
+    if (typeof req.body?.sendTime === 'string') {
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.sendTime)) {
+        return res.status(400).json({ error: 'Use valid 24-hour HH:MM time.' });
+      }
       sr.sendTime = req.body.sendTime;
     }
-    if (typeof req.body?.recipients === 'string') sr.recipients = req.body.recipients.slice(0, 160);
-    scheduleSaveState(state);
+    if (typeof req.body?.recipients === 'string') {
+      const tokens = req.body.recipients.split(',').map((s: string) => s.trim()).filter(Boolean);
+      const out: string[] = [];
+      for (const tok of tokens) {
+        const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(tok);
+        const normPhone = normalizeIndianPhone(tok);
+        if (isEmail) out.push(tok.toLowerCase());
+        else if (normPhone) out.push(normPhone);
+        else return res.status(400).json({ error: `Invalid recipient "${tok}".` });
+      }
+      if (out.length === 0) return res.status(400).json({ error: 'At least one valid recipient required.' });
+      sr.recipients = out.join(', ');
+    }
+    flushStateSave(state);
     res.json(sr);
   });
 
   router.delete('/scheduled-reports/:id', requireAuth, (req, res) => {
-    const before = state.scheduledReports.length;
+    const sr = state.scheduledReports.find((item) => item.id === req.params.id);
+    if (!sr) return res.status(404).json({ error: 'Scheduled report not found' });
+    const isRoot = (req.auth?.authorities || []).includes('ALL_AUTHORITIES');
+    if (sr.tenantId ? !canAccessTenant(req.auth, sr.tenantId, state.tenants) : !isRoot) {
+      return res.status(403).json({ error: 'Access denied for this scheduled report.' });
+    }
     state.scheduledReports = state.scheduledReports.filter((item) => item.id !== req.params.id);
-    if (state.scheduledReports.length === before) return res.status(404).json({ error: 'Scheduled report not found' });
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true });
   });
 
@@ -1986,7 +2190,7 @@ export function createApiRouter(io: SocketServer) {
       createdAt: nowIso,
     };
     state.coinTransactions.unshift(txIn, txOut);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json({ ok: true, from, to, tx: txOut, txIn });
   });
 
@@ -2013,7 +2217,7 @@ export function createApiRouter(io: SocketServer) {
       createdAt: new Date().toISOString(),
     };
     state.coinTransactions.unshift(tx);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true, alertWalletInr: targetTenant.alertWalletInr, tx });
   });
 
@@ -2067,6 +2271,116 @@ export function createApiRouter(io: SocketServer) {
     if (parsed.data.paymentMode) inv.paymentMode = parsed.data.paymentMode;
     scheduleSaveState(state);
     res.json(inv);
+  });
+
+  // ---------------- Create Transporter / Client Tenant (with Login User) ----------------
+  router.post('/tenants', requireAuth, (req, res) => {
+    const auths = req.auth?.authorities || [];
+    const canCreate =
+      auths.includes('ALL_AUTHORITIES') ||
+      auths.includes('COIN_BANKING_AUTHORITY') ||
+      auths.includes('SUPPORT_BILLING_AUTHORITY');
+    if (!canCreate) {
+      return res.status(403).json({ error: 'You do not have permission to create transporter accounts.' });
+    }
+    const parsed = CreateTenantSchema.safeParse({
+      ...req.body,
+      inactiveTimeHours: req.body?.inactiveTimeHours !== undefined ? Number(req.body.inactiveTimeHours) : 12,
+      subscriptionExpiryCount:
+        req.body?.subscriptionExpiryCount !== undefined ? Number(req.body.subscriptionExpiryCount) : 10,
+      nearestPoiRadiusM: req.body?.nearestPoiRadiusM !== undefined ? Number(req.body.nearestPoiRadiusM) : 500,
+      minAddressDistanceM: req.body?.minAddressDistanceM !== undefined ? Number(req.body.minAddressDistanceM) : 50,
+      dataRestrictionDays: req.body?.dataRestrictionDays !== undefined ? Number(req.body.dataRestrictionDays) : 180,
+    });
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transporter details.' });
+    }
+    const b = parsed.data;
+    if (b.subscriptionDueDate < b.subscriptionStartDate) {
+      return res.status(400).json({ error: 'Subscription due date cannot be earlier than start date.' });
+    }
+    const loginEmail = (b.email || (b.username.includes('@') ? b.username : `${b.username}@vandetrack.local`)).toLowerCase();
+    if (state.users.some((u) => u.email.toLowerCase() === loginEmail)) {
+      return res.status(409).json({ error: `Account with login "${loginEmail}" already exists.` });
+    }
+    if (state.tenants.some((t) => (t.username || '').toLowerCase() === b.username.toLowerCase())) {
+      return res.status(409).json({ error: `Transporter username "${b.username}" already exists.` });
+    }
+
+    const nowIso = new Date().toISOString();
+    const tenantId = `t-${crypto.randomUUID().slice(0, 8)}`;
+    const parentId = req.auth!.tenantId || state.tenants[0]?.id || null;
+    const tenant = {
+      id: tenantId,
+      parentId,
+      name: b.companyName,
+      type: b.type,
+      customDomain: `${b.username.toLowerCase().replace(/[^a-z0-9-]/g, '')}.vandetrack.com`,
+      city: b.city || '',
+      state: b.state || '',
+      phone: b.phone || '',
+      email: loginEmail,
+      coinBalance: 0,
+      alertWalletInr: 0,
+      dataRestrictionDays: b.dataRestrictionDays,
+      nearestPoiRadiusM: b.nearestPoiRadiusM,
+      minAddressDistanceM: b.minAddressDistanceM,
+      defaultLanguage: b.defaultLanguage,
+      theme: {
+        primary: '#0e7a3d',
+        accent: '#f2790d',
+        brandName: b.companyName,
+        logoUrl: '/images/vandetrack-logo.png',
+      },
+      vehicleCount: 0,
+      status: b.active ? ('ACTIVE' as const) : ('SUSPENDED' as const),
+      username: b.username,
+      timezone: b.timezone,
+      inactiveTimeHours: b.inactiveTimeHours,
+      address: b.address || '',
+      subscriptionStartDate: b.subscriptionStartDate,
+      subscriptionDueDate: b.subscriptionDueDate,
+      subscriptionExtendDate: b.subscriptionExtendDate,
+      subscriptionExpiryCount: b.subscriptionExpiryCount,
+      overwriteSubscriptionForAll: b.overwriteSubscriptionForAll,
+      inactiveAfterExpiry: b.inactiveAfterExpiry,
+      createdAt: nowIso,
+    };
+    const defaultClientAuths = ['USER_VEHICLE_LOCK_AUTHORITY', 'PARKED_SCHEDULAR_AUTHORITY', 'WEB_NOTIFICATIONS_AUTHORITY'];
+    const safeAllowedAuths = new Set([
+      'USER_VEHICLE_LOCK_AUTHORITY',
+      'VEHICLE_LOCK_PASSWORD_AUTHORITY',
+      'PARKED_SCHEDULAR_AUTHORITY',
+      'WEB_NOTIFICATIONS_AUTHORITY',
+      'KML_UPLOAD_AUTHORITY',
+      'AIS140_CERT_AUTHORITY',
+      'COIN_BANKING_AUTHORITY',
+      'CLIENT_THEME_CHANGE_AUTHORITY',
+      'SUPPORT_BILLING_AUTHORITY',
+      'SMS_AUTHORITY',
+      'WHATSAPP_AUTHORITY',
+    ]);
+    // Non-root callers can only grant authorities they themselves hold
+    const callerAuths = new Set(req.auth?.authorities || []);
+    const isRootCaller = callerAuths.has('ALL_AUTHORITIES');
+    const requestedAuths = (b.authorities && b.authorities.length > 0 ? b.authorities : defaultClientAuths).filter(
+      (a) => safeAllowedAuths.has(a) && (isRootCaller || callerAuths.has(a))
+    );
+    const user = {
+      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      email: loginEmail,
+      name: b.contactName || b.companyName,
+      roleId: b.type === 'DEALER' || b.type === 'RESELLER' ? 'role-transporter' : 'role-user',
+      authorities: requestedAuths,
+      passwordHash: hashSecret(b.password),
+      safetyPinHash: hashSecret(config.defaultSafetyPin),
+      createdAt: nowIso,
+    };
+    state.tenants.push(tenant);
+    state.users.push(user);
+    scheduleSaveState(state);
+    res.status(201).json({ tenant, user: getSafeUser(user) });
   });
 
   router.patch('/tenants/:id/theme', requireAuth, requireAuthority('CLIENT_THEME_CHANGE_AUTHORITY'), (req, res) => {
@@ -2175,6 +2489,9 @@ export function createApiRouter(io: SocketServer) {
       issuedAt: new Date().toISOString(),
       validUntil: getIstDateKey(new Date(Date.now() + 365 * 86400 * 1000).toISOString()),
       copies: ['DEALER', 'CUSTOMER', 'DEPARTMENT'] as ['DEALER', 'CUSTOMER', 'DEPARTMENT'],
+      ...(b.panNumber ? { panNumber: b.panNumber.toUpperCase() } : {}),
+      ...(b.aadhaarLast4 ? { aadhaarLast4: b.aadhaarLast4 } : {}),
+      ...(b.fitmentImages && b.fitmentImages.length > 0 ? { fitmentImages: b.fitmentImages } : {}),
     };
     state.fitmentCertificates.unshift(cert);
     scheduleSaveState(state);
@@ -2522,7 +2839,7 @@ export function createApiRouter(io: SocketServer) {
     const v = state.vehicles.find((item) => item.imei === device?.uniqueId);
     if (v && event?.type) {
       const alt = {
-        id: `alt-trc-${Date.now()}`,
+        id: `alt-trc-${crypto.randomUUID().slice(0, 12)}`,
         tenantId: v.tenantId,
         vehicleId: v.id,
         regNumber: v.regNumber,
@@ -2540,6 +2857,7 @@ export function createApiRouter(io: SocketServer) {
         createdAt: new Date().toISOString(),
       };
       state.alerts.unshift(alt);
+      if (state.alerts.length > 200) state.alerts.length = 200;
       scheduleSaveState(state);
       emitToTenant(io, alt.tenantId, 'alert:new', alt);
     }

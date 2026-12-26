@@ -1,11 +1,13 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   Check,
   CheckCheck,
+  ChevronDown,
   Download,
+  Pencil,
   Phone,
   Plus,
   RefreshCw,
@@ -14,6 +16,7 @@ import {
   ShieldAlert,
   Trash2,
   Wallet,
+  X,
 } from 'lucide-react';
 import type { AlertItem, AlertPreferences, AlertRule, LangKey } from '@/lib/types';
 import { DICT } from '@/lib/i18n';
@@ -32,6 +35,7 @@ interface AlertsViewProps {
   onBulkAck?: (status: 'SEEN' | 'RESOLVED', category: 'STANDARD' | 'AI' | 'ALL') => Promise<void>;
   onRefresh?: () => Promise<void>;
   onCreateRule: (rule: Partial<AlertRule>) => Promise<void>;
+  onUpdateRule?: (id: string, rule: Partial<AlertRule>) => Promise<void>;
   onToggleRule?: (id: string, enabled: boolean) => Promise<void>;
   onDeleteRule?: (id: string) => Promise<void>;
   onSavePreferences?: (prefs: Partial<AlertPreferences>) => Promise<void>;
@@ -41,6 +45,8 @@ interface AlertsViewProps {
 }
 
 type AlertFilterKey = 'ALL' | 'NEW' | 'CRITICAL' | 'WARN' | 'RESOLVED';
+
+const EMPTY_CHANNELS = { push: true, sound: true, whatsapp: true, sms: false, email: false, telegram: false };
 
 export default function AlertsView({
   alerts,
@@ -54,6 +60,7 @@ export default function AlertsView({
   onBulkAck,
   onRefresh,
   onCreateRule,
+  onUpdateRule,
   onToggleRule,
   onDeleteRule,
   onSavePreferences,
@@ -71,24 +78,43 @@ export default function AlertsView({
   const [recharging, setRecharging] = useState(false);
 
   const [ruleError, setRuleError] = useState('');
+  const [ruleSuccess, setRuleSuccess] = useState('');
   const [ruleSaving, setRuleSaving] = useState(false);
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+
   const [savedNotice, setSavedNotice] = useState(false);
   const [prefsError, setPrefsError] = useState('');
   const [prefsSaving, setPrefsSaving] = useState(false);
+  const [prefsDirty, setPrefsDirty] = useState(false);
   const [actionError, setActionError] = useState('');
+  const prefsSaveSeqRef = useRef(0);
+  const inFlightPrefsRef = useRef(0);
 
-  const [newRule, setNewRule] = useState({
+  const defaultCooldown = alertPreferences?.defaultCooldownSec ?? 180;
+  const getThresholdMeta = (eventType: string): { unit: string; defaultVal: number; op: AlertRule['conditionOp'] } => {
+    const t = eventType.toLowerCase();
+    if (t.includes('overspeed') || t.includes('speed')) return { unit: 'km/h', defaultVal: 80, op: 'GT' };
+    if (t.includes('temp')) return { unit: '°C', defaultVal: 8, op: 'GT' };
+    if (t.includes('fuel')) return { unit: 'L', defaultVal: 5, op: 'GT' };
+    if (t.includes('idle') || t.includes('stoppage') || t.includes('unreachable')) return { unit: 'min', defaultVal: 15, op: 'GT' };
+    if (t.includes('battery') || t.includes('voltage') || t.includes('power')) return { unit: 'V', defaultVal: 9, op: 'LT' };
+    if (t.includes('distance') || t.includes('drive')) return { unit: 'km', defaultVal: 300, op: 'GT' };
+    return { unit: 'flag', defaultVal: 1, op: 'EQ' };
+  };
+  const blankRule = () => ({
     name: '',
-    eventType: 'Overspeed',
+    eventType: eventTypes[0] || 'Overspeed',
     conditionOp: 'GT' as AlertRule['conditionOp'],
     thresholdValue: 80,
     thresholdMax: 120,
     geofenceFilter: 'ANY' as AlertRule['geofenceFilter'],
     tripFilter: 'ANY' as AlertRule['tripFilter'],
-    cooldownSeconds: alertPreferences?.defaultCooldownSec ?? 180,
+    cooldownSeconds: defaultCooldown,
     messageTemplate: '{VehicleNumber} ({Status}): {Speed} km/h near {Address} at {Time}',
-    channels: { push: true, sound: true, whatsapp: true, sms: false, email: false, telegram: false },
+    channels: { ...EMPTY_CHANNELS },
   });
+  const [newRule, setNewRule] = useState(blankRule);
 
   const [prefs, setPrefs] = useState<AlertPreferences>({
     pushEnabled: alertPreferences?.pushEnabled ?? true,
@@ -104,11 +130,19 @@ export default function AlertsView({
     digestEmail: alertPreferences?.digestEmail ?? 'ops@vandetrack.com',
   });
 
-  // Sync local preferences whenever server updates
+  // Sync from server ONLY when user is NOT mid-edit AND no save request is in flight!
   useEffect(() => {
-    if (!alertPreferences) return;
+    if (!alertPreferences || prefsDirty || inFlightPrefsRef.current > 0) return;
     setPrefs(alertPreferences);
-  }, [alertPreferences]);
+  }, [alertPreferences, prefsDirty]);
+
+  // Keep blank Rule Builder cooldown synced with saved defaultCooldownSec
+  useEffect(() => {
+    if (editingRuleId) return;
+    setNewRule((prev) =>
+      prev.name.trim() ? prev : { ...prev, cooldownSeconds: alertPreferences?.defaultCooldownSec ?? 180 }
+    );
+  }, [alertPreferences?.defaultCooldownSec, editingRuleId]);
 
   const standardAlerts = useMemo(() => alerts.filter((a) => a.category === 'STANDARD'), [alerts]);
   const aiAlerts = useMemo(() => alerts.filter((a) => a.category === 'AI'), [alerts]);
@@ -139,6 +173,7 @@ export default function AlertsView({
   const handleSaveRule = async (e: React.FormEvent) => {
     e.preventDefault();
     setRuleError('');
+    setRuleSuccess('');
     if (!newRule.name.trim()) {
       setRuleError('Rule name is required.');
       return;
@@ -149,15 +184,78 @@ export default function AlertsView({
     }
     setRuleSaving(true);
     try {
-      await onCreateRule({
+      const payload = {
         ...newRule,
+        name: newRule.name.trim(),
         thresholdMax: newRule.conditionOp === 'RANGE' ? newRule.thresholdMax : undefined,
-      });
-      setNewRule({ ...newRule, name: '' });
+      };
+      if (editingRuleId && onUpdateRule) {
+        await onUpdateRule(editingRuleId, payload);
+        setRuleSuccess(`Updated rule "${payload.name}" and saved permanently.`);
+      } else {
+        await onCreateRule(payload);
+        setRuleSuccess(`Created rule "${payload.name}" and saved permanently.`);
+      }
+      setEditingRuleId(null);
+      setNewRule(blankRule());
+      setTimeout(() => setRuleSuccess(''), 3000);
     } catch (err) {
-      setRuleError(err instanceof Error ? err.message : 'Failed to create alert rule.');
+      setRuleError(err instanceof Error ? err.message : 'Failed to save alert rule.');
     } finally {
       setRuleSaving(false);
+    }
+  };
+
+  const startEditRule = (r: AlertRule) => {
+    setEditingRuleId(r.id);
+    setRuleError('');
+    setRuleSuccess('');
+    setNewRule({
+      name: r.name,
+      eventType: r.eventType,
+      conditionOp: r.conditionOp,
+      thresholdValue: r.thresholdValue,
+      thresholdMax: r.thresholdMax ?? r.thresholdValue + 20,
+      geofenceFilter: r.geofenceFilter,
+      tripFilter: r.tripFilter,
+      cooldownSeconds: r.cooldownSeconds,
+      messageTemplate: r.messageTemplate,
+      channels: {
+        push: Boolean(r.channels?.push),
+        sound: Boolean(r.channels?.sound),
+        whatsapp: Boolean(r.channels?.whatsapp),
+        sms: Boolean(r.channels?.sms),
+        email: Boolean(r.channels?.email),
+        telegram: Boolean(r.channels?.telegram),
+      },
+    });
+  };
+
+  // Auto-save full preference snapshot safely (sequence-guarded so rapid toggles never revert each other!)
+  const handleTogglePref = async (key: keyof AlertPreferences, value: boolean) => {
+    const next = { ...prefs, [key]: value };
+    setPrefs(next);
+    setPrefsError('');
+    setSavedNotice(false);
+    if (!onSavePreferences) return;
+    const seq = ++prefsSaveSeqRef.current;
+    inFlightPrefsRef.current += 1;
+    setPrefsSaving(true);
+    try {
+      await onSavePreferences(next);
+      if (seq === prefsSaveSeqRef.current) {
+        setPrefsDirty(false);
+        setSavedNotice(true);
+        setTimeout(() => setSavedNotice(false), 1800);
+      }
+    } catch (err) {
+      if (seq === prefsSaveSeqRef.current) {
+        setPrefsDirty(true);
+        setPrefsError(err instanceof Error ? err.message : 'Failed to save preference.');
+      }
+    } finally {
+      inFlightPrefsRef.current = Math.max(0, inFlightPrefsRef.current - 1);
+      if (inFlightPrefsRef.current === 0) setPrefsSaving(false);
     }
   };
 
@@ -191,7 +289,7 @@ export default function AlertsView({
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4 px-3 pb-24 pt-4 sm:px-5 md:pb-10">
+    <div className="mx-auto max-w-5xl space-y-4 px-3 pb-24 pt-4 sm:px-5 md:pb-12">
       {/* VandeTrack Alert Sub-Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-vt-green px-4 py-3 text-white shadow-md">
         <div className="flex items-center gap-2">
@@ -225,7 +323,7 @@ export default function AlertsView({
         </div>
       </div>
 
-      {/* Inline SMS/WhatsApp Wallet Recharge Banner (safe confirmation — zero accidental charges!) */}
+      {/* Inline SMS/WhatsApp Wallet Recharge Banner */}
       <div className="rounded-2xl border border-vt-orange/30 bg-vt-orangeSoft px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -245,7 +343,7 @@ export default function AlertsView({
         </div>
         {showRecharge && (
           <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-vt-orange/20 pt-2.5">
-            <span className="text-[11px] font-semibold text-vt-muted">Select top-up (dev/Razorpay):</span>
+            <span className="text-[11px] font-semibold text-vt-muted">Select top-up (Admin / Razorpay):</span>
             {[500, 1000, 2500].map((amt) => (
               <button
                 key={amt}
@@ -280,7 +378,7 @@ export default function AlertsView({
       </div>
 
       {actionError && (
-        <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 dark:bg-red-950/30 dark:text-red-300">
+        <div role="alert" className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 dark:bg-red-950/30 dark:text-red-300">
           {actionError}
         </div>
       )}
@@ -291,7 +389,7 @@ export default function AlertsView({
           { key: 'STANDARD', label: 'Alerts', count: standardUnread, total: standardAlerts.length },
           { key: 'AI', label: 'AI Alerts', count: aiUnread, total: aiAlerts.length, icon: Bot },
           { key: 'RULES', label: 'Rule Builder', count: rules.length },
-          { key: 'SETTINGS', label: 'Alert Settings' },
+          { key: 'SETTINGS', label: 'Alert Settings', dot: prefsDirty },
         ].map((tb) => {
           const active = subTab === tb.key;
           return (
@@ -305,6 +403,7 @@ export default function AlertsView({
             >
               {tb.icon && <tb.icon className="h-3.5 w-3.5" />}
               {tb.label}
+              {tb.dot && <span className="h-2 w-2 rounded-full bg-vt-orange" title="Unsaved changes" />}
               {tb.count != null && (
                 <span
                   title={tb.total != null ? `${tb.count} unread of ${tb.total}` : `${tb.count} rules`}
@@ -365,7 +464,6 @@ export default function AlertsView({
             </div>
           </div>
 
-          {/* Severity / Ack Filter Chips */}
           <div className="no-scrollbar flex gap-1.5 overflow-x-auto">
             {(['ALL', 'NEW', 'CRITICAL', 'WARN', 'RESOLVED'] as AlertFilterKey[]).map((fk) => (
               <button
@@ -426,7 +524,6 @@ export default function AlertsView({
                     </div>
                   </div>
 
-                  {/* Direct CTAs on Alert Cards */}
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-[52px] sm:pl-0">
                     <button
                       type="button"
@@ -480,112 +577,176 @@ export default function AlertsView({
 
       {/* RULE BUILDER */}
       {subTab === 'RULES' && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <form onSubmit={handleSaveRule} className="vt-card space-y-3 p-4">
-            <h3 className="flex items-center gap-1.5 font-display text-sm font-bold text-vt-ink">
-              <Plus className="h-4 w-4 text-vt-orange" /> Create Smart Alert Rule
-            </h3>
-            <input
-              id="vt-rule-name"
-              aria-label="Rule Name"
-              required
-              value={newRule.name}
-              onChange={(e) => setNewRule({ ...newRule, name: e.target.value })}
-              placeholder="Rule Name (e.g., Night Highway Overspeed)"
-              className="vt-pill-input w-full px-3.5 py-2 text-xs text-vt-ink"
-            />
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <select
-                id="vt-rule-type"
-                aria-label="Event Type"
-                value={newRule.eventType}
-                onChange={(e) => setNewRule({ ...newRule, eventType: e.target.value })}
-                className="vt-pill-input px-3 py-2 text-xs text-vt-ink"
-              >
-                {eventTypes.map((ev) => <option key={ev} value={ev}>{ev}</option>)}
-              </select>
-              <div className="flex gap-1">
-                <select
-                  id="vt-rule-op"
-                  aria-label="Condition Operator"
-                  value={newRule.conditionOp}
-                  onChange={(e) => setNewRule({ ...newRule, conditionOp: e.target.value as AlertRule['conditionOp'] })}
-                  className="vt-pill-input w-20 px-2 py-2 text-xs text-vt-ink"
+        <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+          <form noValidate onSubmit={handleSaveRule} className="vt-card space-y-3 p-4 sm:p-5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 font-display text-sm font-bold text-vt-ink">
+                {editingRuleId ? <Pencil className="h-4 w-4 text-vt-green" /> : <Plus className="h-4 w-4 text-vt-orange" />}
+                {editingRuleId ? 'Edit Smart Alert Rule' : 'Create Smart Alert Rule'}
+              </h3>
+              {editingRuleId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingRuleId(null);
+                    setNewRule(blankRule());
+                    setRuleError('');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-vt-line px-2.5 py-0.5 text-[10px] font-bold text-vt-muted hover:text-vt-ink"
                 >
-                  {['GT', 'LT', 'GTE', 'LTE', 'EQ', 'RANGE'].map((op) => <option key={op} value={op}>{op}</option>)}
-                </select>
-                <input
-                  id="vt-rule-threshold"
-                  aria-label="Threshold Value"
-                  type="number"
-                  value={newRule.thresholdValue}
-                  onChange={(e) => setNewRule({ ...newRule, thresholdValue: Number(e.target.value) })}
-                  className="vt-pill-input w-full px-3 py-2 text-xs text-vt-ink"
-                />
-                {newRule.conditionOp === 'RANGE' && (
+                  <X className="h-3 w-3" /> Cancel Edit
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label htmlFor="vt-rule-name" className="mb-1 block text-[11px] font-bold text-vt-muted">Rule Name *</label>
+              <input
+                id="vt-rule-name"
+                required
+                value={newRule.name}
+                onChange={(e) => setNewRule({ ...newRule, name: e.target.value })}
+                placeholder="e.g., Night Highway Overspeed"
+                className="vt-pill-input w-full px-3.5 py-2 text-xs text-vt-ink"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div>
+                <label htmlFor="vt-rule-type" className="mb-1 block text-[11px] font-bold text-vt-muted">Event Type</label>
+                <div className="relative">
+                  <select
+                    id="vt-rule-type"
+                    value={newRule.eventType}
+                    onChange={(e) => {
+                      const ev = e.target.value;
+                      const meta = getThresholdMeta(ev);
+                      setNewRule({
+                        ...newRule,
+                        eventType: ev,
+                        ...(editingRuleId ? {} : { conditionOp: meta.op, thresholdValue: meta.defaultVal }),
+                      });
+                    }}
+                    className="vt-pill-input w-full cursor-pointer appearance-none py-2 pl-3 pr-8 text-xs text-vt-ink"
+                  >
+                    {eventTypes.map((ev) => (
+                      <option key={ev} value={ev}>{ev}</option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-vt-muted" />
+                </div>
+              </div>
+
+              <div className={`grid gap-1.5 ${newRule.conditionOp === 'RANGE' ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                <div>
+                  <label htmlFor="vt-rule-op" className="mb-1 block text-[11px] font-bold text-vt-muted">Condition</label>
+                  <div className="relative">
+                    <select
+                      id="vt-rule-op"
+                      value={newRule.conditionOp}
+                      onChange={(e) => setNewRule({ ...newRule, conditionOp: e.target.value as AlertRule['conditionOp'] })}
+                      className="vt-pill-input w-full cursor-pointer appearance-none py-2 pl-2.5 pr-6 text-xs text-vt-ink"
+                    >
+                      {['GT', 'LT', 'GTE', 'LTE', 'EQ', 'RANGE'].map((op) => (
+                        <option key={op} value={op}>{op}</option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3 w-3 -translate-y-1/2 text-vt-muted" />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="vt-rule-threshold" className="mb-1 block text-[11px] font-bold text-vt-muted">
+                    {newRule.conditionOp === 'RANGE' ? 'Min' : 'Threshold'} ({getThresholdMeta(newRule.eventType).unit})
+                  </label>
                   <input
-                    id="vt-rule-max"
-                    aria-label="Max Threshold Value"
+                    id="vt-rule-threshold"
                     type="number"
-                    value={newRule.thresholdMax}
-                    onChange={(e) => setNewRule({ ...newRule, thresholdMax: Number(e.target.value) })}
+                    value={newRule.thresholdValue}
+                    onChange={(e) => setNewRule({ ...newRule, thresholdValue: Number(e.target.value) })}
                     className="vt-pill-input w-full px-3 py-2 text-xs text-vt-ink"
-                    placeholder="Max"
                   />
+                </div>
+                {newRule.conditionOp === 'RANGE' && (
+                  <div>
+                    <label htmlFor="vt-rule-max" className="mb-1 block text-[11px] font-bold text-vt-muted">Max</label>
+                    <input
+                      id="vt-rule-max"
+                      type="number"
+                      value={newRule.thresholdMax}
+                      onChange={(e) => setNewRule({ ...newRule, thresholdMax: Number(e.target.value) })}
+                      className="vt-pill-input w-full px-3 py-2 text-xs text-vt-ink"
+                    />
+                  </div>
                 )}
               </div>
             </div>
 
             <div className="grid grid-cols-3 gap-2">
-              <select
-                aria-label="Geofence Filter"
-                value={newRule.geofenceFilter}
-                onChange={(e) => setNewRule({ ...newRule, geofenceFilter: e.target.value as AlertRule['geofenceFilter'] })}
-                className="vt-pill-input px-2.5 py-1.5 text-[11px] text-vt-ink"
-              >
-                <option value="ANY">Any Zone</option>
-                <option value="INSIDE_ANY">Inside Fence</option>
-                <option value="OUTSIDE_ANY">Outside Fence</option>
-              </select>
-              <select
-                aria-label="Trip Filter"
-                value={newRule.tripFilter}
-                onChange={(e) => setNewRule({ ...newRule, tripFilter: e.target.value as AlertRule['tripFilter'] })}
-                className="vt-pill-input px-2.5 py-1.5 text-[11px] text-vt-ink"
-              >
-                <option value="ANY">Any Trip</option>
-                <option value="ON_TRIP">On Trip</option>
-                <option value="OFF_TRIP">Off Trip</option>
-              </select>
-              <input
-                aria-label="Cooldown Seconds"
-                type="number"
-                min={10}
-                max={86400}
-                value={newRule.cooldownSeconds}
-                onChange={(e) => setNewRule({ ...newRule, cooldownSeconds: Number(e.target.value) })}
-                className="vt-pill-input px-2.5 py-1.5 text-[11px] text-vt-ink"
-                title="Anti-spam cooldown (seconds)"
-                placeholder="Cooldown (s)"
-              />
-            </div>
-
-            <div className="flex flex-wrap gap-2 text-[11px]">
-              {(['push', 'sound', 'whatsapp', 'sms', 'email', 'telegram'] as const).map((ch) => (
-                <label key={ch} className="flex cursor-pointer items-center gap-1 rounded-full border border-vt-line bg-vt-surface2 px-2.5 py-1 font-bold uppercase text-vt-ink">
-                  <input
-                    type="checkbox"
-                    checked={newRule.channels[ch]}
-                    onChange={(e) => setNewRule({ ...newRule, channels: { ...newRule.channels, [ch]: e.target.checked } })}
-                    className="accent-[#0e7a3d]"
-                  />
-                  {ch}
-                </label>
-              ))}
+              <div>
+                <label htmlFor="vt-rule-gf" className="mb-1 block text-[11px] font-bold text-vt-muted">Zone Filter</label>
+                <div className="relative">
+                  <select
+                    id="vt-rule-gf"
+                    value={newRule.geofenceFilter}
+                    onChange={(e) => setNewRule({ ...newRule, geofenceFilter: e.target.value as AlertRule['geofenceFilter'] })}
+                    className="vt-pill-input w-full cursor-pointer appearance-none py-1.5 pl-2.5 pr-6 text-[11px] text-vt-ink"
+                  >
+                    <option value="ANY">Any Zone</option>
+                    <option value="INSIDE_ANY">Inside Fence</option>
+                    <option value="OUTSIDE_ANY">Outside Fence</option>
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3 w-3 -translate-y-1/2 text-vt-muted" />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="vt-rule-trip" className="mb-1 block text-[11px] font-bold text-vt-muted">Trip Filter</label>
+                <div className="relative">
+                  <select
+                    id="vt-rule-trip"
+                    value={newRule.tripFilter}
+                    onChange={(e) => setNewRule({ ...newRule, tripFilter: e.target.value as AlertRule['tripFilter'] })}
+                    className="vt-pill-input w-full cursor-pointer appearance-none py-1.5 pl-2.5 pr-6 text-[11px] text-vt-ink"
+                  >
+                    <option value="ANY">Any Trip</option>
+                    <option value="ON_TRIP">On Trip</option>
+                    <option value="OFF_TRIP">Off Trip</option>
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3 w-3 -translate-y-1/2 text-vt-muted" />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="vt-rule-cd" className="mb-1 block text-[11px] font-bold text-vt-muted">Cooldown (sec)</label>
+                <input
+                  id="vt-rule-cd"
+                  type="number"
+                  min={10}
+                  max={86400}
+                  value={newRule.cooldownSeconds}
+                  onChange={(e) => setNewRule({ ...newRule, cooldownSeconds: Number(e.target.value) })}
+                  className="vt-pill-input w-full px-2.5 py-1.5 text-[11px] text-vt-ink"
+                />
+              </div>
             </div>
 
             <div>
-              <div className="mb-1 text-[10px] font-bold uppercase text-vt-muted">Click token to insert ({templateTokens.length} Dynamic Tokens)</div>
+              <div className="mb-1 text-[10px] font-bold uppercase text-vt-muted">Notification Channels</div>
+              <div className="flex flex-wrap gap-1.5 text-[11px]">
+                {(['push', 'sound', 'whatsapp', 'sms', 'email', 'telegram'] as const).map((ch) => (
+                  <label key={ch} className="flex cursor-pointer items-center gap-1 rounded-full border border-vt-line bg-vt-surface2 px-2.5 py-1 font-bold uppercase text-vt-ink">
+                    <input
+                      type="checkbox"
+                      checked={newRule.channels[ch]}
+                      onChange={(e) => setNewRule({ ...newRule, channels: { ...newRule.channels, [ch]: e.target.checked } })}
+                      className="accent-[#0e7a3d]"
+                    />
+                    {ch}
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-1 text-[10px] font-bold uppercase text-vt-muted">Click token to insert ({templateTokens.length} dynamic tokens)</div>
               <div className="flex flex-wrap gap-1">
                 {templateTokens.map((tok) => (
                   <button
@@ -607,78 +768,146 @@ export default function AlertsView({
               />
             </div>
 
-            {ruleError && <p className="text-xs font-semibold text-red-600">{ruleError}</p>}
+            {ruleError && <p role="alert" className="text-xs font-semibold text-red-600">{ruleError}</p>}
+            {ruleSuccess && <p className="text-xs font-semibold text-vt-green">{ruleSuccess}</p>}
 
             <button
               type="submit"
               disabled={ruleSaving}
-              className="w-full rounded-full bg-vt-green py-2.5 text-xs font-bold text-white hover:bg-vt-green2 disabled:opacity-60"
+              className="w-full rounded-full bg-vt-green py-2.5 text-xs font-bold text-white shadow-sm hover:bg-vt-green2 disabled:opacity-60"
             >
-              {ruleSaving ? 'Saving Rule...' : 'Save Alert Rule'}
+              {ruleSaving ? 'Saving...' : editingRuleId ? 'Update Alert Rule' : 'Save Alert Rule'}
             </button>
           </form>
 
           <div className="space-y-2.5">
-            {rules.map((r) => (
-              <div key={r.id} className={`vt-card p-3.5 transition ${r.enabled ? '' : 'opacity-60'}`}>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-bold text-vt-ink">{r.name}</span>
-                  <div className="flex items-center gap-1.5">
-                    <span className="rounded-full bg-vt-greenSoft px-2 py-0.5 text-[10px] font-bold text-vt-green">
-                      {r.eventType} {r.conditionOp} {r.thresholdValue}{r.conditionOp === 'RANGE' && r.thresholdMax != null ? `–${r.thresholdMax}` : ''}
-                    </span>
-                    {onToggleRule && (
-                      <button
-                        type="button"
-                        onClick={() => void onToggleRule(r.id, !r.enabled).catch((e) => setRuleError(e instanceof Error ? e.message : 'Toggle failed'))}
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                          r.enabled ? 'bg-vt-green text-white' : 'border border-vt-line bg-vt-surface2 text-vt-muted'
-                        }`}
-                      >
-                        {r.enabled ? 'ON' : 'OFF'}
-                      </button>
+            {rules.length === 0 ? (
+              <div className="vt-card p-8 text-center text-xs text-vt-muted">No alert rules configured yet.</div>
+            ) : (
+              rules.map((r) => (
+                <div
+                  key={r.id}
+                  className={`vt-card p-3.5 transition ${r.enabled ? '' : 'opacity-65'} ${
+                    editingRuleId === r.id ? 'border-vt-green ring-2 ring-vt-greenSoft' : ''
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-vt-ink">{r.name}</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-full bg-vt-greenSoft px-2 py-0.5 text-[10px] font-bold text-vt-green">
+                        {r.eventType} {r.conditionOp} {r.thresholdValue}
+                        {r.conditionOp === 'RANGE' && r.thresholdMax != null ? `–${r.thresholdMax}` : ''}
+                      </span>
+                      {onToggleRule && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onToggleRule(r.id, !r.enabled).catch((e) =>
+                              setRuleError(e instanceof Error ? e.message : 'Toggle failed')
+                            )
+                          }
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                            r.enabled ? 'bg-vt-green text-white' : 'border border-vt-line bg-vt-surface2 text-vt-muted'
+                          }`}
+                        >
+                          {r.enabled ? 'ON' : 'OFF'}
+                        </button>
+                      )}
+                      {onUpdateRule && (
+                        <button
+                          type="button"
+                          onClick={() => startEditRule(r)}
+                          className="rounded-full p-1 text-vt-muted hover:bg-vt-surface2 hover:text-vt-ink"
+                          title={`Edit rule ${r.name}`}
+                          aria-label={`Edit rule ${r.name}`}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {onDeleteRule &&
+                        (confirmDeleteRuleId === r.id ? (
+                          <span className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void onDeleteRule(r.id)
+                                  .then(() => {
+                                    setConfirmDeleteRuleId(null);
+                                    if (editingRuleId === r.id) {
+                                      setEditingRuleId(null);
+                                      setNewRule(blankRule());
+                                    }
+                                  })
+                                  .catch((e) => setRuleError(e instanceof Error ? e.message : 'Delete failed'))
+                              }
+                              className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteRuleId(null)}
+                              className="rounded-full border border-vt-line px-2 py-0.5 text-[10px] font-bold text-vt-muted"
+                            >
+                              No
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteRuleId(r.id)}
+                            className="rounded-full p-1 text-vt-muted hover:text-red-600"
+                            title={`Delete rule ${r.name}`}
+                            aria-label={`Delete rule ${r.name}`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                  <p className="mt-1 font-mono text-[11px] text-vt-muted">{r.messageTemplate}</p>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {Object.entries(r.channels)
+                      .filter(([, v]) => v)
+                      .map(([k]) => (
+                        <span
+                          key={k}
+                          className="rounded bg-vt-orangeSoft px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#9a4600] dark:text-[#ffb066]"
+                        >
+                          {k}
+                        </span>
+                      ))}
+                    {r.geofenceFilter !== 'ANY' && (
+                      <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] font-bold text-blue-700 dark:bg-blue-950/40 dark:text-blue-300">
+                        {r.geofenceFilter}
+                      </span>
                     )}
-                    {onDeleteRule && (
-                      <button
-                        type="button"
-                        onClick={() => void onDeleteRule(r.id).catch((e) => setRuleError(e instanceof Error ? e.message : 'Delete failed'))}
-                        className="rounded-full p-1 text-vt-muted hover:text-red-600"
-                        title="Delete rule"
-                        aria-label={`Delete rule ${r.name}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                    {r.tripFilter !== 'ANY' && (
+                      <span className="rounded bg-purple-50 px-1.5 py-0.5 text-[9px] font-bold text-purple-700 dark:bg-purple-950/40 dark:text-purple-300">
+                        {r.tripFilter}
+                      </span>
                     )}
+                    <span className="ml-auto text-[10px] text-vt-muted">Cooldown: {r.cooldownSeconds}s</span>
                   </div>
                 </div>
-                <p className="mt-1 font-mono text-[11px] text-vt-muted">{r.messageTemplate}</p>
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {Object.entries(r.channels).filter(([, v]) => v).map(([k]) => (
-                    <span key={k} className="rounded bg-vt-orangeSoft px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#9a4600] dark:text-[#ffb066]">
-                      {k}
-                    </span>
-                  ))}
-                  {r.geofenceFilter !== 'ANY' && (
-                    <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[9px] font-bold text-blue-700 dark:bg-blue-950/40 dark:text-blue-300">
-                      {r.geofenceFilter}
-                    </span>
-                  )}
-                  {r.tripFilter !== 'ANY' && (
-                    <span className="rounded bg-purple-50 px-1.5 py-0.5 text-[9px] font-bold text-purple-700 dark:bg-purple-950/40 dark:text-purple-300">
-                      {r.tripFilter}
-                    </span>
-                  )}
-                  <span className="ml-auto text-[10px] text-vt-muted">Cooldown: {r.cooldownSeconds}s</span>
-                </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       )}
 
-      {/* ALERT SETTINGS (synced with server, full editable schedule & volume!) */}
+      {/* ALERT SETTINGS (auto-saves toggles immediately + persists numeric/text edits cleanly!) */}
       {subTab === 'SETTINGS' && (
         <div className="space-y-3">
+          <div className="flex items-center justify-between px-1 text-[11px]">
+            <span className="text-vt-muted">Toggles save immediately to the server.</span>
+            {prefsSaving && <span className="font-bold text-vt-orange">Saving...</span>}
+            {!prefsSaving && savedNotice && <span className="font-bold text-vt-green">✓ Saved to server</span>}
+            {!prefsSaving && prefsDirty && !savedNotice && (
+              <span className="font-bold text-vt-orange">Unsaved changes — click Save below</span>
+            )}
+          </div>
+
           <div className="vt-card divide-y divide-vt-line">
             {[
               { key: 'pushEnabled', title: 'Push Notifications', sub: 'Real-time browser & Android APK alerts' },
@@ -696,7 +925,7 @@ export default function AlertsView({
                 <input
                   type="checkbox"
                   checked={Boolean(prefs[row.key as keyof AlertPreferences])}
-                  onChange={(e) => setPrefs({ ...prefs, [row.key]: e.target.checked })}
+                  onChange={(e) => void handleTogglePref(row.key as keyof AlertPreferences, e.target.checked)}
                   className="h-5 w-5 accent-[#0e7a3d]"
                 />
               </label>
@@ -710,7 +939,10 @@ export default function AlertsView({
                   min={0}
                   max={100}
                   value={prefs.soundVolumePct}
-                  onChange={(e) => setPrefs({ ...prefs, soundVolumePct: Number(e.target.value) })}
+                  onChange={(e) => {
+                    setPrefs({ ...prefs, soundVolumePct: Number(e.target.value) });
+                    setPrefsDirty(true);
+                  }}
                   className="mt-1.5 w-full accent-[#0e7a3d]"
                 />
               </label>
@@ -721,7 +953,10 @@ export default function AlertsView({
                   min={10}
                   max={86400}
                   value={prefs.defaultCooldownSec}
-                  onChange={(e) => setPrefs({ ...prefs, defaultCooldownSec: Number(e.target.value) })}
+                  onChange={(e) => {
+                    setPrefs({ ...prefs, defaultCooldownSec: Number(e.target.value) });
+                    setPrefsDirty(true);
+                  }}
                   className="vt-pill-input mt-1 w-full px-3 py-1.5 text-xs text-vt-ink"
                 />
               </label>
@@ -731,7 +966,10 @@ export default function AlertsView({
                   <input
                     type="time"
                     value={prefs.quietStart}
-                    onChange={(e) => setPrefs({ ...prefs, quietStart: e.target.value })}
+                    onChange={(e) => {
+                      setPrefs({ ...prefs, quietStart: e.target.value });
+                      setPrefsDirty(true);
+                    }}
                     className="vt-pill-input mt-1 w-full px-3 py-1.5 text-xs text-vt-ink"
                   />
                 </label>
@@ -740,7 +978,10 @@ export default function AlertsView({
                   <input
                     type="time"
                     value={prefs.quietEnd}
-                    onChange={(e) => setPrefs({ ...prefs, quietEnd: e.target.value })}
+                    onChange={(e) => {
+                      setPrefs({ ...prefs, quietEnd: e.target.value });
+                      setPrefsDirty(true);
+                    }}
                     className="vt-pill-input mt-1 w-full px-3 py-1.5 text-xs text-vt-ink"
                   />
                 </label>
@@ -750,7 +991,10 @@ export default function AlertsView({
                 <input
                   type="email"
                   value={prefs.digestEmail}
-                  onChange={(e) => setPrefs({ ...prefs, digestEmail: e.target.value })}
+                  onChange={(e) => {
+                    setPrefs({ ...prefs, digestEmail: e.target.value });
+                    setPrefsDirty(true);
+                  }}
                   className="vt-pill-input mt-1 w-full px-3 py-1.5 text-xs text-vt-ink"
                 />
               </label>
@@ -758,7 +1002,7 @@ export default function AlertsView({
           </div>
 
           {prefsError && (
-            <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 dark:bg-red-950/30 dark:text-red-300">
+            <div role="alert" className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 dark:bg-red-950/30 dark:text-red-300">
               {prefsError}
             </div>
           )}
@@ -769,20 +1013,36 @@ export default function AlertsView({
             onClick={async () => {
               setPrefsError('');
               setSavedNotice(false);
+              if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test((prefs.digestEmail || '').trim())) {
+                setPrefsError('Enter a valid Daily Digest Email address.');
+                return;
+              }
+              if (prefs.defaultCooldownSec < 10 || prefs.defaultCooldownSec > 86400) {
+                setPrefsError('Default cooldown must be between 10 and 86,400 seconds.');
+                return;
+              }
+              const seq = ++prefsSaveSeqRef.current;
+              inFlightPrefsRef.current += 1;
               setPrefsSaving(true);
               try {
                 await onSavePreferences?.(prefs);
-                setSavedNotice(true);
-                setTimeout(() => setSavedNotice(false), 2500);
+                if (seq === prefsSaveSeqRef.current) {
+                  setPrefsDirty(false);
+                  setSavedNotice(true);
+                  setTimeout(() => setSavedNotice(false), 2500);
+                }
               } catch (err) {
-                setPrefsError(err instanceof Error ? err.message : 'Failed to save alert settings.');
+                if (seq === prefsSaveSeqRef.current) {
+                  setPrefsError(err instanceof Error ? err.message : 'Failed to save alert settings.');
+                }
               } finally {
-                setPrefsSaving(false);
+                inFlightPrefsRef.current = Math.max(0, inFlightPrefsRef.current - 1);
+                if (inFlightPrefsRef.current === 0) setPrefsSaving(false);
               }
             }}
-            className="flex w-full items-center justify-center gap-2 rounded-full bg-[#212121] py-3 text-xs font-bold text-white shadow-lg hover:opacity-95 disabled:opacity-60"
+            className="flex w-full items-center justify-center gap-2 rounded-full bg-vt-green py-3 text-xs font-bold text-white shadow-md hover:bg-vt-green2 disabled:opacity-60"
           >
-            {savedNotice ? <CheckCheck className="h-4 w-4 text-emerald-400" /> : <RefreshCw className={`h-4 w-4 ${prefsSaving ? 'animate-spin' : ''}`} />}
+            {savedNotice ? <CheckCheck className="h-4 w-4" /> : <RefreshCw className={`h-4 w-4 ${prefsSaving ? 'animate-spin' : ''}`} />}
             {prefsSaving ? 'Saving...' : savedNotice ? 'Alert Settings Saved to Server!' : 'Save Alert Preferences'}
           </button>
         </div>

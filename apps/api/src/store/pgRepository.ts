@@ -1,5 +1,81 @@
-import { getPgPool, withTenantClient } from './db.js';
+import { getPgPool, withTenantClient, type AppState } from './db.js';
 import type { AlertItem, TelemetryPoint, Vehicle } from '../types.js';
+
+const SNAPSHOT_KEY = 'vandetrack_primary_state';
+
+/** Ensure the PostgreSQL JSONB snapshot table exists for durable CRUD state across restarts */
+export async function ensurePgSnapshotTable(): Promise<boolean> {
+  const pool = getPgPool();
+  if (!pool) return false;
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS vt_app_state (
+        id TEXT PRIMARY KEY,
+        payload JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    return true;
+  } catch (err) {
+    console.warn('[VandeTrack PG] Snapshot table init failed:', err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+/** Load durable CRUD state from PostgreSQL into memory on server boot */
+export async function loadAppStateFromPg(target: AppState): Promise<boolean> {
+  const pool = getPgPool();
+  if (!pool) return false;
+  try {
+    await ensurePgSnapshotTable();
+    const res = await pool.query<{ payload: Partial<AppState> }>(
+      `SELECT payload FROM vt_app_state WHERE id = $1`,
+      [SNAPSHOT_KEY]
+    );
+    const parsed = res.rows[0]?.payload;
+    if (!parsed || typeof parsed !== 'object') return false;
+    for (const key of Object.keys(target) as (keyof AppState)[]) {
+      const val = parsed[key];
+      if (val !== undefined) {
+        if (Array.isArray(target[key]) && Array.isArray(val)) {
+          (target as Record<string, unknown>)[key] = val;
+        } else if (
+          target[key] &&
+          typeof target[key] === 'object' &&
+          !Array.isArray(target[key]) &&
+          val &&
+          typeof val === 'object' &&
+          !Array.isArray(val)
+        ) {
+          (target as Record<string, unknown>)[key] = { ...target[key], ...val };
+        }
+      }
+    }
+    return true;
+  } catch (err) {
+    console.warn('[VandeTrack PG] Failed to load state from Postgres:', err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+/** Atomically upsert full CRUD state into PostgreSQL JSONB */
+export async function saveAppStateToPg(source: AppState): Promise<boolean> {
+  const pool = getPgPool();
+  if (!pool) return false;
+  try {
+    await ensurePgSnapshotTable();
+    await pool.query(
+      `INSERT INTO vt_app_state (id, payload, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+      [SNAPSHOT_KEY, JSON.stringify(source)]
+    );
+    return true;
+  } catch (err) {
+    console.warn('[VandeTrack PG] Failed to save state to Postgres:', err instanceof Error ? err.message : err);
+    return false;
+  }
+}
 
 /**
  * Parameterized PostgreSQL + TimescaleDB + PostGIS repository adapters.

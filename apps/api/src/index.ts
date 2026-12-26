@@ -5,6 +5,7 @@ import { Server as SocketServer } from 'socket.io';
 import { config, assertProductionConfig } from './config.js';
 import { initializeStore, state } from './store/db.js';
 import { flushStateSave } from './store/repository.js';
+import { loadAppStateFromPg, saveAppStateToPg } from './store/pgRepository.js';
 import { verifyJwt } from './middleware/auth.js';
 import { createApiRouter } from './routes/api.js';
 import { startLiveSimulator, stopLiveSimulator } from './services/simulator.js';
@@ -159,13 +160,37 @@ const shutdown = async () => {
   stopLiveSimulator();
   stopWatchdogScheduler();
   await stopGpsTcpListeners();
-  flushStateSave(state);
+  if (config.databaseUrl) {
+    await saveAppStateToPg(state);
+  } else {
+    flushStateSave(state);
+  }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000);
 };
 process.on('SIGINT', () => void shutdown());
 process.on('SIGTERM', () => void shutdown());
-
-server.listen(config.port, '0.0.0.0', () => {
-  console.log(`VandeTrack API + WebSocket listening on http://0.0.0.0:${config.port}`);
+process.on('unhandledRejection', (reason) => {
+  console.error('[VandeTrack UnhandledRejection]', reason instanceof Error ? reason.message : reason);
 });
+process.on('uncaughtException', (err) => {
+  console.error('[VandeTrack UncaughtException]', err?.message || err);
+  try {
+    flushStateSave(state);
+  } catch {
+    // Best-effort flush before exit
+  }
+  process.exit(1);
+});
+
+async function bootstrapServer() {
+  if (config.databaseUrl) {
+    const restored = await loadAppStateFromPg(state);
+    console.log(`[VandeTrack PG] Snapshot restored=${restored}`);
+  }
+  server.listen(config.port, '0.0.0.0', () => {
+    console.log(`VandeTrack API + WebSocket listening on http://0.0.0.0:${config.port}`);
+  });
+}
+
+void bootstrapServer();

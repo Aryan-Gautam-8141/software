@@ -2,18 +2,25 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   Bike,
   Bus,
   Car,
+  ChevronDown,
+  Clock,
   Lock,
+  MapPin,
   MoreHorizontal,
+  Navigation,
   ParkingSquare,
   PieChart as PieChartIcon,
   Plus,
+  RotateCcw,
   Search,
   ShieldCheck,
   Thermometer,
   Truck,
+  WifiOff,
   X,
   Zap,
 } from 'lucide-react';
@@ -56,6 +63,11 @@ function isLiveRecording(v: Vehicle): boolean {
   return Number.isFinite(ageMs) && ageMs < 15 * 60_000;
 }
 
+function pctLabel(count: number, total: number): string {
+  if (total <= 0) return '0%';
+  return `${Math.round((count / total) * 100)}%`;
+}
+
 export default function VehiclesView({
   vehicles,
   lang,
@@ -76,7 +88,6 @@ export default function VehiclesView({
     return ['ALL', ...Array.from(s)];
   }, [vehicles]);
 
-  // Reset groupFilter automatically if its last vehicle was deleted/reassigned
   useEffect(() => {
     if (groupFilter !== 'ALL' && !groups.includes(groupFilter)) {
       setGroupFilter('ALL');
@@ -121,6 +132,8 @@ export default function VehiclesView({
     return list;
   }, [vehicles, query, statusFilter, groupFilter, sortKey]);
 
+  const hasActiveFilters = query.trim() !== '' || statusFilter !== 'ALL' || groupFilter !== 'ALL' || sortKey !== 'DEFAULT';
+
   const donutData = [
     { name: 'Moving', value: counts.MOVING, color: '#0e7a3d' },
     { name: 'Idle', value: counts.IDLE, color: '#f2790d' },
@@ -131,21 +144,160 @@ export default function VehiclesView({
   ].filter((d) => d.value > 0);
 
   const tabs = [
-    { key: 'ALL', label: t.all, count: counts.ALL },
-    { key: 'MOVING', label: t.moving, count: counts.MOVING },
-    { key: 'IDLE', label: t.idle, count: counts.IDLE },
-    { key: 'PARKED', label: t.parked, count: counts.PARKED },
-    { key: 'NO_DATA', label: t.noData, count: counts.NO_DATA },
-    { key: 'EXPIRED', label: t.expired, count: counts.EXPIRED },
-    ...(counts.DISABLED > 0 || statusFilter === 'DISABLED' ? [{ key: 'DISABLED', label: 'Disabled', count: counts.DISABLED }] : []),
-    ...(mode === 'BUSINESS' ? [{ key: 'AIS140', label: 'AIS-140', count: counts.AIS140 }] : []),
+    { key: 'ALL', label: t.all, count: counts.ALL, dot: '#0f172a' },
+    { key: 'MOVING', label: t.moving, count: counts.MOVING, dot: '#0e7a3d' },
+    { key: 'IDLE', label: t.idle, count: counts.IDLE, dot: '#f2790d' },
+    { key: 'PARKED', label: t.parked, count: counts.PARKED, dot: '#1976d2' },
+    { key: 'NO_DATA', label: t.noData, count: counts.NO_DATA, dot: '#dc2626' },
+    { key: 'EXPIRED', label: t.expired, count: counts.EXPIRED, dot: '#64748b' },
+    ...(counts.DISABLED > 0 || statusFilter === 'DISABLED'
+      ? [{ key: 'DISABLED', label: 'Disabled', count: counts.DISABLED, dot: '#94a3b8' }]
+      : []),
+    ...(mode === 'BUSINESS' ? [{ key: 'AIS140', label: 'AIS-140', count: counts.AIS140, dot: '#d9660a' }] : []),
   ];
+
+  const kpiCards = [
+    {
+      key: 'MOVING',
+      label: 'Moving Now',
+      value: counts.MOVING,
+      pct: pctLabel(counts.MOVING, counts.ALL),
+      icon: Activity,
+      cardClass: 'border-emerald-200/80 bg-emerald-50/70 hover:border-emerald-400 dark:border-emerald-900/60 dark:bg-emerald-950/25',
+      ringClass: 'ring-2 ring-vt-green',
+      iconClass: 'bg-vt-green text-white',
+      numClass: 'text-vt-green',
+    },
+    {
+      key: 'IDLE',
+      label: 'Idle / Engine ON',
+      value: counts.IDLE,
+      pct: pctLabel(counts.IDLE, counts.ALL),
+      icon: Clock,
+      cardClass: 'border-amber-200/80 bg-amber-50/70 hover:border-amber-400 dark:border-amber-900/60 dark:bg-amber-950/25',
+      ringClass: 'ring-2 ring-vt-orange',
+      iconClass: 'bg-vt-orange text-white',
+      numClass: 'text-vt-orange',
+    },
+    {
+      key: 'PARKED',
+      label: 'Parked Safe',
+      value: counts.PARKED,
+      pct: pctLabel(counts.PARKED, counts.ALL),
+      icon: ParkingSquare,
+      cardClass: 'border-blue-200/80 bg-blue-50/70 hover:border-blue-400 dark:border-blue-900/60 dark:bg-blue-950/25',
+      ringClass: 'ring-2 ring-[#1976d2]',
+      iconClass: 'bg-[#1976d2] text-white',
+      numClass: 'text-[#1976d2] dark:text-blue-400',
+    },
+    {
+      key: 'NO_DATA',
+      label: 'Offline / No Data',
+      value: counts.NO_DATA,
+      pct: pctLabel(counts.NO_DATA, counts.ALL),
+      icon: WifiOff,
+      cardClass: 'border-red-200/80 bg-red-50/70 hover:border-red-400 dark:border-red-900/60 dark:bg-red-950/25',
+      ringClass: 'ring-2 ring-red-500',
+      iconClass: 'bg-red-600 text-white',
+      numClass: 'text-red-600 dark:text-red-400',
+    },
+    {
+      key: 'AIS140',
+      label: 'AIS-140 / NavIC',
+      value: counts.AIS140,
+      pct: pctLabel(counts.AIS140, counts.ALL),
+      icon: ShieldCheck,
+      cardClass: 'border-orange-200/80 bg-orange-50/60 hover:border-orange-400 dark:border-orange-900/60 dark:bg-orange-950/25',
+      ringClass: 'ring-2 ring-vt-orange',
+      iconClass: 'bg-[#d9660a] text-white',
+      numClass: 'text-[#b45309] dark:text-amber-300',
+    },
+  ];
+
+  const resetAllFilters = () => {
+    setQuery('');
+    setStatusFilter('ALL');
+    setGroupFilter('ALL');
+    setSortKey('DEFAULT');
+  };
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-4 px-3 pb-24 pt-4 sm:px-5 md:pb-8">
-      {/* Dual Capsule Search + Group + Sort Bar */}
-      <div className="flex flex-col items-stretch justify-center gap-2.5 sm:flex-row sm:items-center">
-        <div className="vt-pill-input flex flex-1 items-center gap-2 px-4 py-2.5 sm:max-w-md">
+      {/* Executive Fleet Summary Card (Donut with centered total + 5 balanced semantic KPIs) */}
+      {showDonut && mode === 'BUSINESS' && (
+        <div className="vt-card grid grid-cols-1 items-center gap-5 p-4 sm:p-5 lg:grid-cols-[210px_1fr]">
+          <div className="relative mx-auto flex h-36 w-36 items-center justify-center">
+            {donutData.length === 0 ? (
+              <span className="text-xs font-semibold text-vt-muted">No vehicles</span>
+            ) : (
+              <>
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={donutData}
+                      dataKey="value"
+                      innerRadius={44}
+                      outerRadius={64}
+                      paddingAngle={2.5}
+                      stroke="none"
+                    >
+                      {donutData.map((entry) => (
+                        <Cell key={entry.name} fill={entry.color} />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      contentStyle={{
+                        borderRadius: '10px',
+                        border: '1px solid #e2ece5',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                      }}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+                  <span className="font-display text-2xl font-extrabold leading-none text-vt-ink">{counts.ALL}</span>
+                  <span className="mt-0.5 text-[9px] font-bold uppercase tracking-wider text-vt-muted">Fleet</span>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+            {kpiCards.map((k) => {
+              const Icon = k.icon;
+              const active = statusFilter === k.key;
+              return (
+                <button
+                  key={k.key}
+                  type="button"
+                  onClick={() => setStatusFilter(active ? 'ALL' : k.key)}
+                  className={`flex flex-col justify-between rounded-2xl border p-3.5 text-left transition hover:-translate-y-0.5 hover:shadow-sm ${k.cardClass} ${
+                    active ? k.ringClass : ''
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`inline-flex h-8 w-8 items-center justify-center rounded-xl shadow-sm ${k.iconClass}`}>
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <span className="rounded-full bg-white/75 px-2 py-0.5 text-[10px] font-extrabold text-slate-600 dark:bg-black/30 dark:text-slate-300">
+                      {k.pct}
+                    </span>
+                  </div>
+                  <div className="mt-3">
+                    <div className={`font-display text-2xl font-extrabold leading-none ${k.numClass}`}>{k.value}</div>
+                    <div className="mt-1 text-[11px] font-semibold text-vt-muted">{k.label}</div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Cohesive Fleet Control Toolbar */}
+      <div className="vt-card flex flex-col gap-2.5 p-2.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-1 items-center gap-2 rounded-xl border border-vt-line bg-vt-surface2 px-3.5 py-2 focus-within:border-vt-green sm:max-w-md">
           <Search className="h-4 w-4 shrink-0 text-vt-muted" />
           <input
             id="vt-veh-search"
@@ -154,7 +306,7 @@ export default function VehiclesView({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t.searchPlaceholder}
-            className="w-full bg-transparent text-sm text-vt-ink placeholder:text-vt-muted focus:outline-none"
+            className="w-full bg-transparent text-xs font-medium text-vt-ink placeholder:text-vt-muted focus:outline-none sm:text-sm"
           />
           {query && (
             <button type="button" onClick={() => setQuery('')} aria-label="Clear search">
@@ -164,42 +316,63 @@ export default function VehiclesView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            id="vt-veh-group-filter"
-            aria-label="Filter by group"
-            value={groupFilter}
-            onChange={(e) => setGroupFilter(e.target.value)}
-            className="vt-pill-input flex-1 px-4 py-2.5 text-xs font-semibold text-vt-ink sm:flex-none"
-          >
-            {groups.map((g) => (
-              <option key={g} value={g}>
-                {g === 'ALL' ? 'All Groups' : g}
-              </option>
-            ))}
-          </select>
+          <div className="relative flex-1 sm:flex-none">
+            <select
+              id="vt-veh-group-filter"
+              aria-label="Filter by group"
+              value={groupFilter}
+              onChange={(e) => setGroupFilter(e.target.value)}
+              className="w-full cursor-pointer appearance-none rounded-xl border border-vt-line bg-vt-surface2 py-2 pl-3.5 pr-8 text-xs font-bold text-vt-ink focus:border-vt-green focus:outline-none"
+            >
+              {groups.map((g) => (
+                <option key={g} value={g}>
+                  {g === 'ALL' ? 'All Groups' : g}
+                </option>
+              ))}
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-vt-muted" />
+          </div>
 
-          <select
-            id="vt-veh-sort"
-            aria-label="Sort vehicles"
-            value={sortKey}
-            onChange={(e) => setSortKey(e.target.value as SortKey)}
-            className="vt-pill-input flex-1 px-3.5 py-2.5 text-xs font-semibold text-vt-ink sm:flex-none"
-          >
-            <option value="DEFAULT">Sort: Default</option>
-            <option value="SPEED_DESC">Sort: Highest Speed</option>
-            <option value="KM_DESC">Sort: Most KM Today</option>
-            <option value="RECENT">Sort: Most Recent</option>
-            <option value="REG_ASC">Sort: Reg # (A–Z)</option>
-          </select>
+          <div className="relative flex-1 sm:flex-none">
+            <select
+              id="vt-veh-sort"
+              aria-label="Sort vehicles"
+              value={sortKey}
+              onChange={(e) => setSortKey(e.target.value as SortKey)}
+              className="w-full cursor-pointer appearance-none rounded-xl border border-vt-line bg-vt-surface2 py-2 pl-3.5 pr-8 text-xs font-bold text-vt-ink focus:border-vt-green focus:outline-none"
+            >
+              <option value="DEFAULT">Sort: Default</option>
+              <option value="SPEED_DESC">Highest Speed</option>
+              <option value="KM_DESC">Most KM Today</option>
+              <option value="RECENT">Most Recent</option>
+              <option value="REG_ASC">Reg # (A–Z)</option>
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-vt-muted" />
+          </div>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="inline-flex h-9 items-center gap-1 rounded-xl border border-vt-line bg-vt-surface2 px-3 text-xs font-bold text-vt-muted hover:border-red-300 hover:text-red-600"
+              title="Reset filters"
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Reset
+            </button>
+          )}
+
+          <span className="hidden rounded-xl bg-vt-surface2 px-2.5 py-2 text-[11px] font-bold text-vt-muted lg:inline-block">
+            {filtered.length} / {vehicles.length}
+          </span>
 
           {mode === 'BUSINESS' && (
             <button
               type="button"
               onClick={() => setShowDonut((s) => !s)}
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full border transition ${
-                showDonut ? 'border-vt-green bg-vt-greenSoft text-vt-green' : 'border-vt-line bg-vt-card text-vt-muted'
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition ${
+                showDonut ? 'border-vt-green bg-vt-greenSoft text-vt-green' : 'border-vt-line bg-vt-surface2 text-vt-muted hover:text-vt-ink'
               }`}
-              title="Toggle Fleet Status Donut"
+              title="Toggle Fleet Summary"
               aria-label="Toggle Fleet Status Donut"
             >
               <PieChartIcon className="h-4 w-4" />
@@ -209,83 +382,74 @@ export default function VehiclesView({
           <button
             type="button"
             onClick={onOpenAddVehicle}
-            className="flex h-10 shrink-0 items-center gap-1 rounded-full bg-vt-orange px-4 text-xs font-bold text-white shadow-sm hover:bg-vt-orange2 sm:hidden"
+            className="flex h-9 shrink-0 items-center gap-1 rounded-xl bg-vt-orange px-3.5 text-xs font-bold text-white shadow-sm hover:bg-vt-orange2 sm:hidden"
           >
             <Plus className="h-4 w-4" /> Add
           </button>
         </div>
       </div>
 
-      {/* Status Donut Strip with clickable quick filters */}
-      {showDonut && mode === 'BUSINESS' && (
-        <div className="vt-card grid grid-cols-1 items-center gap-4 p-4 sm:grid-cols-[200px_1fr]">
-          <div className="mx-auto flex h-32 w-40 items-center justify-center">
-            {donutData.length === 0 ? (
-              <span className="text-xs font-semibold text-vt-muted">No vehicles</span>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie data={donutData} dataKey="value" innerRadius={34} outerRadius={54} paddingAngle={3}>
-                    {donutData.map((entry) => (
-                      <Cell key={entry.name} fill={entry.color} />
-                    ))}
-                  </Pie>
-                  <Tooltip />
-                </PieChart>
-              </ResponsiveContainer>
+      {/* Main Vehicle List Container with Integrated Flush Status Tabs */}
+      <div className="vt-card overflow-hidden">
+        <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-b border-vt-line bg-vt-surface2/60 px-3 py-2">
+          {tabs.map((tab) => {
+            const active = statusFilter === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setStatusFilter(tab.key)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold transition ${
+                  active
+                    ? 'bg-vt-green text-white shadow-sm'
+                    : 'text-vt-muted hover:bg-vt-card hover:text-vt-ink'
+                }`}
+              >
+                {tab.key !== 'ALL' && (
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: active ? '#ffffff' : tab.dot }}
+                  />
+                )}
+                <span>{tab.label}</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.2 font-display text-[11px] font-extrabold ${
+                    active ? 'bg-white/20 text-white' : 'bg-vt-card text-vt-ink'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {filtered.length === 0 ? (
+          <div className="space-y-2 p-12 text-center">
+            <p className="text-sm font-semibold text-vt-ink">No vehicles match your current filters.</p>
+            <p className="text-xs text-vt-muted">Try clearing your search or switching back to All vehicles.</p>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="mt-2 inline-flex items-center gap-1 rounded-full bg-vt-green px-4 py-1.5 text-xs font-bold text-white"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Show All Vehicles
+              </button>
             )}
           </div>
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-            <button type="button" onClick={() => setStatusFilter('MOVING')} className="rounded-xl bg-vt-greenSoft p-3 text-left transition hover:ring-2 hover:ring-vt-green/40">
-              <div className="text-[11px] font-semibold text-vt-muted">Moving Now</div>
-              <div className="font-display text-2xl font-bold text-vt-green">{counts.MOVING}</div>
-            </button>
-            <button type="button" onClick={() => setStatusFilter('IDLE')} className="rounded-xl bg-vt-orangeSoft p-3 text-left transition hover:ring-2 hover:ring-vt-orange/40">
-              <div className="text-[11px] font-semibold text-vt-muted">Idle / Engine ON</div>
-              <div className="font-display text-2xl font-bold text-vt-orange">{counts.IDLE}</div>
-            </button>
-            <button type="button" onClick={() => setStatusFilter('PARKED')} className="rounded-xl bg-blue-50 p-3 text-left transition hover:ring-2 hover:ring-blue-400/40 dark:bg-blue-950/40">
-              <div className="text-[11px] font-semibold text-vt-muted">Parked Safe</div>
-              <div className="font-display text-2xl font-bold text-[#1976d2] dark:text-blue-400">{counts.PARKED}</div>
-            </button>
-            <button type="button" onClick={() => setStatusFilter('AIS140')} className="rounded-xl bg-red-50 p-3 text-left transition hover:ring-2 hover:ring-red-400/40 dark:bg-red-950/40">
-              <div className="text-[11px] font-semibold text-vt-muted">AIS-140 / NavIC</div>
-              <div className="font-display text-2xl font-bold text-vt-ink">{counts.AIS140}</div>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Centered Underline Status Counters */}
-      <div className="no-scrollbar flex items-center justify-start gap-2 overflow-x-auto border-b border-vt-line sm:justify-center sm:gap-5">
-        {tabs.map((tab) => {
-          const active = statusFilter === tab.key;
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              onClick={() => setStatusFilter(tab.key)}
-              className={`relative shrink-0 px-3 pb-2.5 pt-1 text-center transition ${
-                active ? 'text-vt-green' : 'text-vt-muted hover:text-vt-ink'
-              }`}
-            >
-              <div className="text-xs font-bold">{tab.label}</div>
-              <div className="font-display text-sm font-extrabold">{tab.count}</div>
-              {active && <span className="absolute bottom-0 left-1 right-1 h-[3px] rounded-t-full bg-vt-green" />}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Responsive List */}
-      <div className="vt-card overflow-hidden">
-        {filtered.length === 0 ? (
-          <div className="p-10 text-center text-sm text-vt-muted">No vehicles match your search/filter.</div>
         ) : (
           <div className="divide-y divide-vt-line">
             {filtered.map((v) => {
               const col = statusColor(v.status);
               const liveRec = isLiveRecording(v);
+              const primaryLoc = v.telemetry.geofenceRelative || v.telemetry.address || 'Awaiting first GPS fix';
+              const hasDistinctAddress =
+                Boolean(v.telemetry.address) &&
+                v.telemetry.address.trim().toLowerCase() !== primaryLoc.trim().toLowerCase();
+              const driverLabel =
+                v.driverName && v.driverName !== 'Unassigned' ? `Driver: ${v.driverName}` : 'No driver assigned';
+
               return (
                 <div
                   key={v.id}
@@ -298,57 +462,83 @@ export default function VehiclesView({
                       onSelectVehicle(v);
                     }
                   }}
-                  className="flex cursor-pointer flex-col gap-3 p-3.5 transition hover:bg-vt-surface2 focus:bg-vt-surface2 focus:outline-none sm:p-4 lg:flex-row lg:items-center lg:gap-4"
+                  style={{ borderLeftColor: col }}
+                  className="group flex cursor-pointer flex-col gap-3 border-l-[3px] p-3.5 transition hover:bg-vt-surface2/80 focus:bg-vt-surface2 focus:outline-none sm:px-4 sm:py-3.5 lg:flex-row lg:items-center lg:gap-5"
                 >
-                  {/* Icon + Reg + Alias */}
-                  <div className="flex min-w-[230px] items-center gap-3">
-                    <div
-                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl text-white shadow-sm"
-                      style={{ backgroundColor: col }}
-                    >
-                      <VehicleIcon category={v.category} />
+                  {/* Left: Icon + IND Plate + Badges + Alias */}
+                  <div className="flex min-w-[260px] items-center gap-3.5">
+                    <div className="relative shrink-0">
+                      <div
+                        className="flex h-11 w-11 items-center justify-center rounded-2xl text-white shadow-sm"
+                        style={{ backgroundColor: col }}
+                      >
+                        <VehicleIcon category={v.category} />
+                      </div>
+                      {v.status === 'MOVING' && (
+                        <span className="absolute -bottom-0.5 -right-0.5 h-3.5 w-3.5 rounded-full border-2 border-vt-card bg-emerald-500">
+                          <span className="block h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                        </span>
+                      )}
                     </div>
+
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-stretch overflow-hidden rounded-md border border-slate-300 bg-white shadow-xs dark:border-slate-600 dark:bg-slate-900">
+                          <span className="flex items-center bg-[#1F4FA3] px-1 text-[7px] font-extrabold text-white">IND</span>
+                          <span className="px-1.5 py-0.5 font-display text-xs font-extrabold tracking-wide text-slate-900 dark:text-slate-100">
+                            {v.regNumber}
+                          </span>
+                        </span>
                         {liveRec ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-red-600 px-1.5 py-0.5 text-[9px] font-extrabold text-white">
+                          <span className="inline-flex items-center gap-1 rounded-md bg-red-600 px-1.5 py-0.5 text-[9px] font-extrabold text-white">
                             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" /> REC
                           </span>
                         ) : (
-                          <span className="inline-flex items-center rounded bg-slate-500/20 px-1.5 py-0.5 text-[9px] font-extrabold text-slate-600 dark:text-slate-300">
+                          <span className="inline-flex items-center rounded-md bg-slate-200 px-1.5 py-0.5 text-[9px] font-extrabold text-slate-600 dark:bg-slate-700 dark:text-slate-300">
                             {v.status === 'EXPIRED' ? 'EXPIRED' : v.status === 'DISABLED' ? 'DISABLED' : 'OFFLINE'}
                           </span>
                         )}
-                        <span className="font-display text-sm font-bold text-vt-ink">{v.regNumber}</span>
                         {v.isAis140 && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-vt-orangeSoft px-1.5 py-0.5 text-[9px] font-bold text-[#9a4600] dark:text-[#ffb066]">
+                          <span className="inline-flex items-center gap-0.5 rounded-md bg-vt-orangeSoft px-1.5 py-0.5 text-[9px] font-bold text-[#9a4600] dark:text-[#ffb066]">
                             <ShieldCheck className="h-2.5 w-2.5" /> AIS-140
                           </span>
                         )}
-                        {v.immobilized && <Lock className="h-3.5 w-3.5 text-red-600" />}
-                        {v.safeParking.enabled && <ParkingSquare className="h-3.5 w-3.5 text-vt-orange" />}
+                        {v.immobilized && <Lock className="h-3.5 w-3.5 text-red-600" aria-label="Immobilized" />}
+                        {v.safeParking.enabled && <ParkingSquare className="h-3.5 w-3.5 text-vt-orange" aria-label="Safe Parking ON" />}
                       </div>
-                      <p className="truncate text-xs text-vt-muted">
-                        {v.alias} · {v.category.replace('_', ' ')}
+                      <p className="mt-1 truncate text-xs text-vt-muted">
+                        <span className="font-semibold text-vt-ink/85">{v.alias}</span> · {v.category.replace('_', ' ')} ·{' '}
+                        {v.groupName}
                       </p>
                     </div>
                   </div>
 
-                  {/* Geofence-Relative Location */}
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-semibold text-[#1976d2] dark:text-blue-400">
-                      {v.telemetry.geofenceRelative || v.telemetry.address}
+                  {/* Center: Deduplicated Location + Smart Metadata Subtitle */}
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[#1976d2] group-hover:underline dark:text-blue-400">
+                      <MapPin className="h-3.5 w-3.5 shrink-0 text-vt-orange" />
+                      <span className="truncate">{primaryLoc}</span>
+                    </div>
+                    <p className="truncate pl-5 text-[11px] text-vt-muted">
+                      {hasDistinctAddress
+                        ? v.telemetry.address
+                        : `${driverLabel} · ${v.protocol} · ${v.simProvider}`}
                     </p>
-                    <p className="truncate text-[11px] text-vt-muted">{v.telemetry.address}</p>
                   </div>
 
-                  {/* Status + Speed + Sensors + Freshness */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 lg:min-w-[260px] lg:justify-end">
+                  {/* Right: Telemetry Chips + Divider + KPI Stats + Quick Actions */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 lg:min-w-[360px] lg:justify-end">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${statusBgClass(v.status)}`}>
+                      <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${statusBgClass(v.status)}`}>
                         {v.status === 'MOVING' ? `${Math.round(v.telemetry.speedKmph)} km/h` : v.status}
                       </span>
-                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${v.telemetry.ignition ? 'bg-vt-greenSoft text-vt-green' : 'border border-vt-line bg-vt-surface2 text-vt-muted'}`}>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                          v.telemetry.ignition
+                            ? 'bg-vt-greenSoft text-vt-green'
+                            : 'border border-vt-line bg-vt-surface2 text-vt-muted'
+                        }`}
+                      >
                         IGN {v.telemetry.ignition ? 'ON' : 'OFF'}
                       </span>
                       {v.telemetry.tempC != null && (
@@ -363,25 +553,42 @@ export default function VehiclesView({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 lg:border-l lg:border-vt-line lg:pl-4">
                       <div className="text-right">
-                        <div className="font-display text-xs font-bold text-vt-ink">Today: {v.todayKm.toFixed(1)} km</div>
-                        <div className="text-[10px] text-vt-muted">
-                          {formatMinutes(v.todayMovingMin)} run · {formatAgo(v.lastUpdate)}
+                        <div className="font-display text-sm font-extrabold leading-tight text-vt-ink">
+                          {v.todayKm.toFixed(1)} <span className="text-[10px] font-bold text-vt-muted">km</span>
+                        </div>
+                        <div className="text-[10px] font-medium text-vt-muted">
+                          {formatMinutes(v.todayMovingMin)} · {formatAgo(v.lastUpdate)}
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenQuickSheet(v);
-                        }}
-                        className="flex h-9 w-9 items-center justify-center rounded-full border border-vt-line bg-vt-surface2 text-vt-ink transition hover:border-vt-green hover:bg-vt-greenSoft"
-                        aria-label={`Quick actions for ${v.regNumber}`}
-                      >
-                        <MoreHorizontal className="h-4 w-4" />
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectVehicle(v);
+                          }}
+                          className="hidden h-8 w-8 items-center justify-center rounded-full border border-vt-line bg-vt-card text-vt-green transition hover:border-vt-green hover:bg-vt-green hover:text-white sm:flex"
+                          title={`Track ${v.regNumber} on Map`}
+                          aria-label={`Track ${v.regNumber} on Map`}
+                        >
+                          <Navigation className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenQuickSheet(v);
+                          }}
+                          className="flex h-8 w-8 items-center justify-center rounded-full border border-vt-line bg-vt-card text-vt-ink transition hover:border-vt-green hover:bg-vt-greenSoft"
+                          title={`Quick actions for ${v.regNumber}`}
+                          aria-label={`Quick actions for ${v.regNumber}`}
+                        >
+                          <MoreHorizontal className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

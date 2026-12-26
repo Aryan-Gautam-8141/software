@@ -5,8 +5,11 @@ export const DEFAULT_OVERSPEED_LIMIT_KMPH = 80;
 const MAX_DT_SEC_PER_TICK = 600; // cap 10 min per gap so offline tunnels never over-credit time
 const MIN_MOVED_METERS = 5;
 const MAX_MOVED_METERS = 50_000;
+const FUEL_SLOSH_NOISE_L = 0.15;
 const FUEL_FILL_THRESHOLD_L = 1.5;
 const FUEL_THEFT_THRESHOLD_L = 3.0;
+const MIN_MILEAGE_FUEL_L = 0.5;
+const MIN_MILEAGE_KM = 0.5;
 
 /** Current calendar date in IST (YYYY-MM-DD) for daily counter rollover */
 export function getIstDateKey(isoOrMs: string | number = Date.now()): string {
@@ -60,7 +63,7 @@ export function recomputeDerivedKpis(vehicle: Vehicle): void {
     vehicle.avgSpeedKmph = 0;
   }
 
-  if (vehicle.category !== 'EV' && vehicle.fuelConsumedL >= 0.1 && vehicle.todayKm > 0) {
+  if (vehicle.category !== 'EV' && vehicle.fuelConsumedL >= MIN_MILEAGE_FUEL_L && vehicle.todayKm >= MIN_MILEAGE_KM) {
     vehicle.mileageKmpl = Number((vehicle.todayKm / vehicle.fuelConsumedL).toFixed(1));
   } else {
     vehicle.mileageKmpl = 0;
@@ -91,10 +94,13 @@ export function applyTelemetryKpis(
     vehicle.statsDateIst = nextDateKey;
   }
 
-  const movedM = haversineMeters(
-    { lat: prevPoint.lat, lng: prevPoint.lng },
-    { lat: nextPoint.lat, lng: nextPoint.lng }
-  );
+  const hasPrevFix = !(Math.abs(prevPoint.lat) < 0.0001 && Math.abs(prevPoint.lng) < 0.0001);
+  const movedM = hasPrevFix
+    ? haversineMeters(
+        { lat: prevPoint.lat, lng: prevPoint.lng },
+        { lat: nextPoint.lat, lng: nextPoint.lng }
+      )
+    : 0;
   const deltaKm = movedM >= MIN_MOVED_METERS && movedM <= MAX_MOVED_METERS ? movedM / 1000 : 0;
 
   // Lifetime odometer & today distance
@@ -129,9 +135,15 @@ export function applyTelemetryKpis(
     vehicle.stopsCount += 1;
   }
 
-  // Fuel sensor mathematical accounting (non-EV with fuel tank)
+  // Fuel sensor mathematical accounting (non-EV with real previous fix & fuel reading — stops fake fills on boot/reconnect!)
   let fuelDropDetectedL = 0;
-  if (vehicle.category !== 'EV' && nextPoint.fuelCapacity > 0) {
+  if (
+    hasPrevFix &&
+    prevPoint.fuelLiters > 0 &&
+    vehicle.category !== 'EV' &&
+    nextPoint.fuelCapacity > 0 &&
+    nextPoint.fuelLiters >= 0
+  ) {
     const deltaFuel = Number((nextPoint.fuelLiters - prevPoint.fuelLiters).toFixed(3));
     if (deltaFuel >= FUEL_FILL_THRESHOLD_L) {
       vehicle.fuelFillL = Number((vehicle.fuelFillL + deltaFuel).toFixed(2));
@@ -139,7 +151,7 @@ export function applyTelemetryKpis(
       const theft = Math.abs(deltaFuel);
       vehicle.fuelTheftL = Number((vehicle.fuelTheftL + theft).toFixed(2));
       fuelDropDetectedL = theft;
-    } else if (deltaFuel < 0) {
+    } else if (deltaFuel <= -FUEL_SLOSH_NOISE_L) {
       vehicle.fuelConsumedL = Number((vehicle.fuelConsumedL + Math.abs(deltaFuel)).toFixed(2));
     }
   }
@@ -225,11 +237,11 @@ export function computeStatsFromHistory(
 
     if (prev.speedKmph > 2 && cur.speedKmph <= 2) stops += 1;
 
-    if (category !== 'EV' && cur.fuelCapacity > 0) {
+    if (category !== 'EV' && cur.fuelCapacity > 0 && prev.fuelLiters > 0 && cur.fuelLiters >= 0) {
       const df = cur.fuelLiters - prev.fuelLiters;
       if (df >= FUEL_FILL_THRESHOLD_L) fuelFill += df;
       else if (df <= -FUEL_THEFT_THRESHOLD_L && cur.speedKmph <= 2) fuelTheft += Math.abs(df);
-      else if (df < 0) fuelConsumed += Math.abs(df);
+      else if (df <= -FUEL_SLOSH_NOISE_L) fuelConsumed += Math.abs(df);
     }
   }
 
@@ -238,7 +250,7 @@ export function computeStatsFromHistory(
       ? Math.round(Math.min(maxSpeed || 250, totalKm / (movingMin / 60)))
       : 0;
   const mileage =
-    category !== 'EV' && fuelConsumed >= 0.1 && totalKm > 0
+    category !== 'EV' && fuelConsumed >= MIN_MILEAGE_FUEL_L && totalKm >= MIN_MILEAGE_KM
       ? Number((totalKm / fuelConsumed).toFixed(1))
       : 0;
 

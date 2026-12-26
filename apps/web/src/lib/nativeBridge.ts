@@ -63,3 +63,50 @@ export async function exportTextFile(filename: string, content: string, mimeType
   URL.revokeObjectURL(url);
   return true;
 }
+
+/**
+ * Safely registers native FCM push notifications when running inside a Capacitor APK
+ * that has @capacitor/push-notifications + google-services.json configured.
+ * Returns `{ supported, reason }` honestly without throwing in web or unsigned builds.
+ */
+export async function registerNativePushNotifications(
+  onToken: (token: string) => void | Promise<void>
+): Promise<{ supported: boolean; reason?: string }> {
+  if (!isCapacitorNative()) {
+    return { supported: false, reason: 'Web browser (WebSocket alerts active)' };
+  }
+  const win = window as unknown as {
+    Capacitor?: {
+      Plugins?: {
+        PushNotifications?: {
+          requestPermissions: () => Promise<{ receive: string }>;
+          register: () => Promise<void>;
+          addListener: (event: string, cb: (data: { value?: string }) => void) => Promise<void>;
+        };
+      };
+    };
+  };
+  const push = win.Capacitor?.Plugins?.PushNotifications;
+  if (!push) {
+    return {
+      supported: false,
+      reason: 'Install @capacitor/push-notifications and add android/app/google-services.json to enable FCM.',
+    };
+  }
+  try {
+    const perm = await push.requestPermissions();
+    if (perm.receive !== 'granted') {
+      return { supported: false, reason: 'Notification permission denied by user.' };
+    }
+    await push.addListener('registration', (tokenData) => {
+      if (tokenData?.value) void onToken(tokenData.value);
+    });
+    await push.register();
+    return { supported: true };
+  } catch (err) {
+    return {
+      supported: false,
+      reason: err instanceof Error ? err.message : 'FCM registration failed',
+    };
+  }
+}

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { AlertItem, AlertPreferences, AlertRule, Tenant, Vehicle } from '../types.js';
 
 /** TrackoBit-inspired 11 dynamic alert template tokens */
@@ -121,8 +122,15 @@ export interface AlertEvalContext {
 
 function isQuietHours(prefs?: AlertPreferences): boolean {
   if (!prefs?.quietHoursEnabled) return false;
-  const now = new Date();
-  const curMin = now.getHours() * 60 + now.getMinutes();
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date());
+  const curH = Number(parts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
+  const curM = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  const curMin = curH * 60 + curM;
   const [sh, sm] = (prefs.quietStart || '23:00').split(':').map(Number);
   const [eh, em] = (prefs.quietEnd || '06:00').split(':').map(Number);
   const startMin = sh * 60 + sm;
@@ -179,7 +187,7 @@ export function evaluateAlertRulesForVehicle(
       }
     }
     created.push({
-      id: `alt-${now}-${Math.floor(Math.random() * 10000)}`,
+      id: `alt-${crypto.randomUUID().slice(0, 12)}`,
       tenantId: vehicle.tenantId,
       vehicleId: vehicle.id,
       regNumber: vehicle.regNumber,
@@ -458,7 +466,7 @@ export function evaluateAlertRulesForVehicle(
       }
 
       created.push({
-        id: `alt-${now}-${Math.floor(Math.random() * 10000)}`,
+        id: `alt-${crypto.randomUUID().slice(0, 12)}`,
         tenantId: vehicle.tenantId,
         vehicleId: vehicle.id,
         regNumber: vehicle.regNumber,

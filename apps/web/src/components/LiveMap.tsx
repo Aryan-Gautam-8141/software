@@ -394,7 +394,7 @@ export default function LiveMap({
           continue;
         }
         const elapsed = nowMs - anim.startMs;
-        const k = Math.min(1, elapsed / anim.durationMs);
+        const k = Math.max(0, Math.min(1, elapsed / anim.durationMs));
         const lat = anim.fromLat + (anim.toLat - anim.fromLat) * k;
         const lng = anim.fromLng + (anim.toLng - anim.fromLng) * k;
         marker.setLatLng([lat, lng]);
@@ -402,8 +402,21 @@ export default function LiveMap({
       }
       rafRef.current = requestAnimationFrame(tick);
     };
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      glideMapRef.current.clear();
+      for (const v of latestVehiclesRef.current) {
+        const m = markerMapRef.current.get(v.id);
+        if (m && isValidLatLng(v.telemetry?.lat, v.telemetry?.lng)) {
+          m.setLatLng([v.telemetry.lat, v.telemetry.lng]);
+          lastTargetRef.current.set(v.id, { lat: v.telemetry.lat, lng: v.telemetry.lng });
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     rafRef.current = requestAnimationFrame(tick);
     return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -536,6 +549,7 @@ export default function LiveMap({
       markerMapRef.current.clear();
       markerMetaRef.current.clear();
       glideMapRef.current.clear();
+      lastTargetRef.current.clear();
 
       const cellPx = 64;
       const buckets = new Map<string, Vehicle[]>();

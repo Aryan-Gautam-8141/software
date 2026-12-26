@@ -23,6 +23,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import {
+  isValidIndianPhone,
+  isValidIndianReg,
+  isValidRtoCode,
+  sanitizePhoneInput,
+} from '@/lib/validation';
 import type {
   Announcement,
   CallLog,
@@ -189,6 +195,9 @@ export default function DealerHubView({
   const [certCategory, setCertCategory] = useState('Commercial Goods Vehicle');
   const [certSos, setCertSos] = useState(2);
   const [certNavic, setCertNavic] = useState(true);
+  const [certPan, setCertPan] = useState('');
+  const [certAadhaarLast4, setCertAadhaarLast4] = useState('');
+  const [certPhotos, setCertPhotos] = useState<string[]>([]);
   const [selectedCertId, setSelectedCertId] = useState<string>('');
 
   // CRM states
@@ -745,6 +754,14 @@ export default function DealerHubView({
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              if (!isValidIndianReg(jobReg)) {
+                setActionErr('Enter a valid Indian vehicle registration number (e.g. RJ14 VT 1001).');
+                return;
+              }
+              if (jobPhone.trim() && !isValidIndianPhone(jobPhone)) {
+                setActionErr('Technician phone must be a valid 10-digit Indian mobile number.');
+                return;
+              }
               void runSafe('create-job', async () => {
                 await onCreateJobSheet({
                   vehicleReg: jobReg.trim().toUpperCase(),
@@ -793,10 +810,13 @@ export default function DealerHubView({
             />
             <div className="grid grid-cols-2 gap-2">
               <input
+                type="tel"
+                inputMode="numeric"
+                maxLength={10}
                 aria-label="Technician Phone"
                 value={jobPhone}
-                onChange={(e) => setJobPhone(e.target.value)}
-                placeholder="Phone"
+                onChange={(e) => setJobPhone(sanitizePhoneInput(e.target.value))}
+                placeholder="10-digit phone"
                 className="vt-pill-input w-full px-3 py-2 text-xs text-vt-ink"
               />
               <input
@@ -906,6 +926,14 @@ export default function DealerHubView({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                if (!isValidIndianReg(certReg)) {
+                  setActionErr('Enter a valid Indian vehicle registration number (e.g. RJ14 VT 1001).');
+                  return;
+                }
+                if (!isValidRtoCode(certRto)) {
+                  setActionErr('Enter a valid Indian RTO code (e.g. RJ-14).');
+                  return;
+                }
                 void runSafe('create-cert', async () => {
                   const created = await onCreateCert({
                     vehicleReg: certReg.trim().toUpperCase(),
@@ -917,12 +945,18 @@ export default function DealerHubView({
                     engineNumber: certEngine.trim().toUpperCase() || undefined,
                     sosCount: Number(certSos),
                     hasNavic: certNavic,
+                    panNumber: certPan.trim().toUpperCase() || undefined,
+                    aadhaarLast4: certAadhaarLast4.trim() || undefined,
+                    fitmentImages: certPhotos.length > 0 ? certPhotos : undefined,
                   });
                   if (created?.id) setSelectedCertId(created.id);
                   setCertReg('');
                   setCertImei('');
                   setCertIccid('');
                   setCertChassis('');
+                  setCertPan('');
+                  setCertAadhaarLast4('');
+                  setCertPhotos([]);
                   setCertEngine('');
                 });
               }}
@@ -997,6 +1031,77 @@ export default function DealerHubView({
                 placeholder="Vehicle Category"
                 className="vt-pill-input w-full px-3.5 py-2 text-xs text-vt-ink"
               />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  aria-label="Owner PAN Number"
+                  maxLength={10}
+                  value={certPan}
+                  onChange={(e) => setCertPan(e.target.value.toUpperCase())}
+                  placeholder="PAN # (optional)"
+                  className="vt-pill-input w-full px-3 py-2 font-mono text-xs uppercase text-vt-ink"
+                />
+                <input
+                  aria-label="Owner Aadhaar Last 4 Digits"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={certAadhaarLast4}
+                  onChange={(e) => setCertAadhaarLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="Aadhaar last 4"
+                  className="vt-pill-input w-full px-3 py-2 font-mono text-xs text-vt-ink"
+                />
+              </div>
+              <div className="space-y-1.5 rounded-xl border border-vt-line bg-vt-surface2 p-2.5">
+                <div className="flex items-center justify-between text-[11px] font-bold text-vt-ink">
+                  <span>Fitment Photos ({certPhotos.length}/4)</span>
+                  <label className="cursor-pointer rounded-full bg-vt-greenSoft px-2.5 py-0.5 text-[10px] font-bold text-vt-green hover:bg-vt-green hover:text-white">
+                    + Upload
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        const files = Array.from(e.target.files || []);
+                        e.target.value = '';
+                        const room = Math.max(0, 4 - certPhotos.length);
+                        for (const file of files.slice(0, room)) {
+                          if (file.size > 450_000) {
+                            setActionErr(`Photo "${file.name}" exceeds 450 KB. Compress it before uploading.`);
+                            continue;
+                          }
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            if (typeof reader.result === 'string') {
+                              setCertPhotos((prev) => (prev.length < 4 ? [...prev, reader.result as string] : prev));
+                            }
+                          };
+                          reader.readAsDataURL(file);
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+                {certPhotos.length > 0 ? (
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {certPhotos.map((src, i) => (
+                      <div key={i} className="relative overflow-hidden rounded-lg border border-vt-line">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={src} alt={`Fitment ${i + 1}`} className="h-12 w-full object-cover" />
+                        <button
+                          type="button"
+                          onClick={() => setCertPhotos((prev) => prev.filter((_, idx) => idx !== i))}
+                          aria-label={`Remove photo ${i + 1}`}
+                          className="absolute right-0.5 top-0.5 rounded-full bg-black/70 p-0.5 text-white"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[10px] text-vt-muted">Optional: JPEG/PNG/WebP up to 450 KB each (max 4 photos).</p>
+                )}
+              </div>
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-vt-ink">
                 <input
                   type="checkbox"
@@ -1078,8 +1183,31 @@ export default function DealerHubView({
                 </div>
                 <div><span className="text-vt-muted">Vendor</span><div className="font-bold">{selectedCert.vendorName}</div></div>
                 <div><span className="text-vt-muted">Authorized Dealer</span><div className="font-bold">{selectedCert.dealerName}</div></div>
+                {(selectedCert.panNumber || selectedCert.aadhaarLast4) && (
+                  <div>
+                    <span className="text-vt-muted">Owner KYC</span>
+                    <div className="font-mono font-bold">
+                      {selectedCert.panNumber ? `PAN: ${selectedCert.panNumber}` : ''}
+                      {selectedCert.panNumber && selectedCert.aadhaarLast4 ? ' · ' : ''}
+                      {selectedCert.aadhaarLast4 ? `Aadhaar: XXXX-${selectedCert.aadhaarLast4}` : ''}
+                    </div>
+                  </div>
+                )}
                 <div><span className="text-vt-muted">Valid Until</span><div className="font-bold text-vt-orange">{selectedCert.validUntil}</div></div>
               </div>
+              {selectedCert.fitmentImages && selectedCert.fitmentImages.length > 0 && (
+                <div className="mt-4 border-t border-vt-line pt-3">
+                  <div className="mb-2 text-[11px] font-bold uppercase text-vt-muted">Fitment Photographic Proof</div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {selectedCert.fitmentImages.map((src, idx) => (
+                      <div key={idx} className="overflow-hidden rounded-lg border border-vt-line">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={src} alt={`Fitment proof ${idx + 1}`} className="h-24 w-full object-cover" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="mt-5 flex flex-wrap gap-2">
                 {selectedCert.copies.map((c) => (
@@ -1102,6 +1230,10 @@ export default function DealerHubView({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
+                  if (!isValidIndianPhone(enqPhone)) {
+                    setActionErr('Lead phone must be a valid 10-digit Indian mobile number (starting with 6–9).');
+                    return;
+                  }
                   void runSafe('create-enq', async () => {
                     await onCreateEnquiry({
                       leadName: enqName.trim(),
@@ -1120,7 +1252,7 @@ export default function DealerHubView({
                 className="grid grid-cols-2 gap-2"
               >
                 <input required aria-label="Lead Name" placeholder="Lead Name *" value={enqName} onChange={(e) => setEnqName(e.target.value)} className="vt-pill-input px-3 py-1.5 text-xs" />
-                <input required aria-label="Lead Phone" placeholder="Phone *" value={enqPhone} onChange={(e) => setEnqPhone(e.target.value)} className="vt-pill-input px-3 py-1.5 text-xs" />
+                <input required type="tel" inputMode="numeric" maxLength={10} aria-label="Lead Phone" placeholder="10-digit Phone *" value={enqPhone} onChange={(e) => setEnqPhone(sanitizePhoneInput(e.target.value))} className="vt-pill-input px-3 py-1.5 text-xs" />
                 <input aria-label="Company" placeholder="Company" value={enqCompany} onChange={(e) => setEnqCompany(e.target.value)} className="vt-pill-input px-3 py-1.5 text-xs" />
                 <div className="flex gap-2">
                   <input aria-label="City" placeholder="City" value={enqCity} onChange={(e) => setEnqCity(e.target.value)} className="vt-pill-input min-w-0 flex-1 px-3 py-1.5 text-xs" />

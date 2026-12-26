@@ -1,69 +1,66 @@
 # VandeTrack — Cross-Device & Cross-Account Handoff Guide
 
-Welcome back! Everything from our previous session (including all 3 planning & audit artifacts that normally live outside the workspace) has been saved inside this Git repository so you can resume seamlessly from **any computer and any AI account**.
+Welcome back! Read **[AGENTS.md](./AGENTS.md)** and **[HONEST-GAPS.md](./HONEST-GAPS.md)** at the start of any new session on any computer or account.
 
 ---
 
-## 1. Where We Paused (Exact Status)
+## 1. Current Verified State (`2026-12-26`)
 
-1. **Working Prototype & Android APK Pipeline Built:**
-   - **Frontend (`apps/web`):** Next.js 15 + Tailwind + Leaflet (OpenStreetMap + Dark Mode + Satellite) + Recharts + Socket.IO + Capacitor 7 Android wrapper (`apps/web/android`), styled with the official **VandeTrack** theme (`#0e7a3d` Emerald + `#f2790d` Saffron, `Manrope` & `Space Grotesk`, `EN / HI / TA`, Desktop `56px` 8-tab topbar + Mobile 5-tab bottom bar + Offline Demo Fallback).
-   - **Backend (`apps/api`):** Express + Socket.IO + Highway GPS Simulator + Direct Multi-Protocol TCP Listener (`:5023` GT06, `:5170` AIS-140, `:5027` Teltonika, `:5001` TK103) + Traccar webhook endpoints.
-   - **Infra (`infra/`):** `docker-compose.yml`, `infra/db/001_schema.sql` (PostgreSQL 16 + TimescaleDB + PostGIS), and `infra/traccar/traccar.xml`.
-2. **Full Honest Audit Completed:**
-   - Read **[docs/02-HONEST-ENGINEERING-ASSESSMENT.md](./docs/02-HONEST-ENGINEERING-ASSESSMENT.md)** — documents **10 live-reproduced P0 bugs** (TCP framing, GT06 ACK serial offset, AIS-140 `DDMM.MMMM` & bypassed alerts/playback, TK103/Teltonika stubs, `traccar.xml` `its.port`, RAM-only storage, missing JWT auth & Zod validation, `GET /api/diagnostics/run` 404 in UI/APK, expired raw-JSON share links, WebSocket URL reconnect, and Android Back button / native file share).
-3. **Production Hardening Plan Ready for Your Review (NOT Executed Yet):**
-   - Read **[docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md](./docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md)** — this is the exact `/plan` document created right before wrapping up. **No code changes from this plan have been applied yet**, waiting for your review.
+1. **All 5 Components of `docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md` Are Implemented (AIS-140 + GT06 Only — Zero Teltonika/TK103):**
+   - **Backend (`apps/api`):** Express + Socket.IO (tenant-isolated rooms) + Framed TCP GPS Listeners (`AIS140 :5170`, `GT06 :5023`) + Unified `ingestTelemetry()` pipeline + Mathematical KPI engine + Watchdog scheduler (strict IST) + Pluggable MSG91/WhatsApp/Telegram/Email/FCM notification adapters + JWT Auth, scrypt hashing, hashed Safety PIN & RBAC guards + Strict Indian Zod validations (10-digit phone, RTO DL, plate, SIM, calendar date, SSRF-hardened webhooks) + Atomic JSON store (`apps/api/data/vandetrack-store.json` when `DATABASE_URL` is unset) + PostgreSQL/TimescaleDB/PostGIS repository adapter (`pgRepository.ts`).
+   - **Frontend (`apps/web`):** Next.js 15 + React 19 + Tailwind CSS + Leaflet (in-place markers, real clustering, click-to-draw geofences, road-snapped Ramer-Douglas-Peucker corridors, public `?share=<token>` live map) + Recharts + Socket.IO (infinite reconnect + 4s HTTP polling fallback) + **7-tab TrackoBit-style Add Vehicle Wizard** + Redesigned `VehiclesView`, `DriversAndDocsView` (`+ Add Driver` modal), `AlertsView` (full rule edit + `flushStateSave`), `DealerHubView`, `AccountAndDiagView`, `GeofencesView`, `ReportsView`, branded `error.tsx` / `global-error.tsx`, and Capacitor 7 Android wrapper (`@capacitor/app`, `@capacitor/filesystem`, `@capacitor/share`).
+   - **Infra (`infra/`):** Hardened Docker Compose (`TimescaleDB + PostGIS`, `Redis`, `Traccar v6` with `its.port=5170` & `forward.type=json`, `API`, `Web`, `Caddy 2` auto HTTPS/WSS, optional `geo` profile for self-hosted OSRM/Nominatim), `infra/db/001_schema.sql` (recursive RLS policies), `scripts/vps-setup.sh`, and `scripts/deploy-vps.sh`.
+   - **Simulator Default:** `ENABLE_SIMULATOR=false` (real GPS hardware only unless explicitly enabled for local preview).
+2. **Honest Remaining Gaps Tracked Live:**
+   - See **[HONEST-GAPS.md](./HONEST-GAPS.md)** — tracks every open production gap (VPS deployment, real vendor API keys, FCM `google-services.json`, release-signed HTTPS APK, GitHub SHA-256 sync, and deferred enterprise add-ons).
 
 ---
 
-## 2. Documents Inside `docs/`
+## 2. Documents Inside This Repo
 
 | File | Purpose |
 |---|---|
-| [docs/01-MASTER-SOFTWARE-PLAN.md](./docs/01-MASTER-SOFTWARE-PLAN.md) | Competitor scan (Millitrack, Uffizio/Trakzee, TrackoBit, Fleettrack) + VandeTrack master feature blueprint & 7 Mermaid diagrams |
-| [docs/02-HONEST-ENGINEERING-ASSESSMENT.md](./docs/02-HONEST-ENGINEERING-ASSESSMENT.md) | Honest line-by-line code, GPS-to-VPS tunnel, protocol parser, endpoint, UI/UX & APK audit with 10 live test proofs |
-| [docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md](./docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md) | **Next step to review & approve:** 5-component production implementation plan + verification suite |
-| [AGENTS.md](./AGENTS.md) | Automatic project rules & context for AI coding agents (strictly English, brand tokens, architecture, pause point) |
+| [AGENTS.md](./AGENTS.md) | Permanent rules, brand tokens, architecture & working standard (strictly English) |
+| [HONEST-GAPS.md](./HONEST-GAPS.md) | Living tracker of open & resolved production gaps |
+| [docs/01-MASTER-SOFTWARE-PLAN.md](./docs/01-MASTER-SOFTWARE-PLAN.md) | Competitor scan (Millitrack, Uffizio/Trakzee, TrackoBit, Fleettrack) & feature blueprint |
+| [docs/02-HONEST-ENGINEERING-ASSESSMENT.md](./docs/02-HONEST-ENGINEERING-ASSESSMENT.md) | Historical pre-fix audit proving the 10 P0 bugs (now resolved) |
+| [docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md](./docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md) | Production hardening blueprint (implemented) |
+| [docs/04-REAL-WORLD-IMPLEMENTATION.md](./docs/04-REAL-WORLD-IMPLEMENTATION.md) | Cloudonfire Ubuntu VPS (`87.232.72.155`) rollout guide |
 
 ---
 
 ## 3. Setup on Your Next Device (Windows / macOS / Linux)
 
 ```bash
-# 1. Clone your GitHub repository
 git clone <YOUR_GITHUB_REPO_URL> vandetrack
 cd vandetrack
-
-# 2. Install monorepo dependencies (Node.js 20+ recommended)
 npm install
 
-# 3. Terminal 1 — Start Backend API + Socket.IO + GPS TCP Listeners (port 4000)
+# Terminal 1 — Backend API + Socket.IO + GPS TCP Listeners (port 4000, :5170, :5023)
 npm run dev:api
 
-# 4. Terminal 2 — Start Next.js Web App (port 3000)
+# Terminal 2 — Next.js Web App (port 3000)
 npm run dev:web
 ```
 
-### Optional: Rebuild `VandeTrack.apk` on the New Device
+### Build & Verify
+```bash
+npm run build --workspace=@vandetrack/api
+node --test apps/api/dist/__tests__/regression.test.js
+npm run build --workspace=@vandetrack/web
+```
+
+### Optional: Rebuild `VandeTrack.apk`
 Requires **JDK 17+** and **Android SDK (API 35)**:
-- **Windows (PowerShell):** `npm run build:apk` *(auto-detects `JAVA_HOME` and `ANDROID_HOME`)*
+- **Windows (PowerShell):** `npm run build:apk`
 - **macOS / Linux:** `bash scripts/build-apk.sh`
 
 ---
 
-## 4. Copy-Paste Prompt for Your Next AI Session (Any Account / Any IDE)
-
-Once you open this cloned repository on your new device, paste this exact prompt to resume immediately:
+## 4. Copy-Paste Prompt for Any New AI Session
 
 ```text
-Read AGENTS.md, HANDOFF.md, docs/02-HONEST-ENGINEERING-ASSESSMENT.md, and docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md to restore full context of VandeTrack. Communicate strictly in English.
+Read AGENTS.md, HANDOFF.md, and HONEST-GAPS.md to restore full context of VandeTrack. Communicate strictly in English and follow the Real-World Production Standard and Honest Gaps Auto-Tracking rules.
 
-I am resuming from where we paused before reviewing docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md. Briefly confirm you have loaded the context and ask me if I want to modify anything in the implementation plan or proceed with the 4 open decisions.
+Briefly confirm current status and open gaps, then wait for my next instruction.
 ```
-
-### The 4 Open Decisions Waiting in `docs/03-PRODUCTION-IMPLEMENTATION-PLAN.md`
-1. **Execution Scope:** Execute all components end-to-end *(recommended)*, or fix GPS parsers + UI/APK bugs first before adding JWT Login?
-2. **Local Persistence:** Use an atomic local disk store (`apps/api/data/vandetrack-store.json`) when `DATABASE_URL` is unset alongside full PostgreSQL/TimescaleDB/PostGIS support *(recommended)*, or connect directly to a remote Postgres URL?
-3. **First Physical GPS Tracker & Tunnel:** Which tracker model are you connecting first (`Concox/GT06`, `AIS-140 / VT-140`, `Teltonika`, or `TK103`), and via a **Cloud VPS Static IP** or **router port-forwarding**?
-4. **Demo Simulator:** Keep simulator ON in dev with automatic per-vehicle pause when real GPS packets arrive *(recommended)*, or OFF by default?

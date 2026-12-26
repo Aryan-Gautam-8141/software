@@ -31,6 +31,7 @@ import {
   setForceOffline,
   type AuthUser,
 } from '@/lib/api';
+import { isValidIndianReg, isValidSimNumber, sanitizeDigitsInput } from '@/lib/validation';
 
 interface DiagResult {
   totalLatencyMs: number;
@@ -139,7 +140,17 @@ export default function AccountAndDiagView({
       apiFetch<ListenerInfo>('/api/gps/listener-info').then(setListenerInfo),
     ];
     if (isRoot) {
-      jobs.push(apiFetch<{ packets: RawPacket[] }>('/api/gps/raw-packets').then((r) => setPackets(r.packets)));
+      jobs.push(
+        apiFetch<{ packets: RawPacket[] }>('/api/gps/raw-packets').then((r) => {
+          const seen = new Set<string>();
+          const unique = r.packets.filter((p) => {
+            if (seen.has(p.id)) return false;
+            seen.add(p.id);
+            return true;
+          });
+          setPackets(unique);
+        })
+      );
     }
     Promise.allSettled(jobs).finally(() => setGpsBusy(false));
   };
@@ -217,7 +228,10 @@ export default function AccountAndDiagView({
           speedKmph: 58,
         }),
       });
-      setPackets((prev) => [pkt, ...prev].slice(0, 60));
+      setPackets((prev) => {
+        if (prev.some((p) => p.id === pkt.id)) return prev;
+        return [pkt, ...prev].slice(0, 60);
+      });
       setGpsMsg({ ok: true, text: `Injected dev test packet (${pkt.protocol} · ${pkt.imei}).` });
       apiFetch<ListenerInfo>('/api/gps/listener-info').then(setListenerInfo).catch(() => {});
     } catch (err) {
@@ -593,6 +607,14 @@ export default function AccountAndDiagView({
                 onSubmit={async (e) => {
                   e.preventDefault();
                   setOnboardErr('');
+                  if (!isValidIndianReg(onboardReg)) {
+                    setOnboardErr('Enter a valid Indian vehicle registration number (e.g. RJ14 VT 5555).');
+                    return;
+                  }
+                  if (!isValidSimNumber(onboardSim)) {
+                    setOnboardErr('SIM number must be 10–22 digits only.');
+                    return;
+                  }
                   setOnboardBusy(true);
                   try {
                     await onOnboardDevice(
@@ -620,10 +642,12 @@ export default function AccountAndDiagView({
                 />
                 <input
                   required
+                  inputMode="numeric"
+                  maxLength={22}
                   aria-label="SIM Number"
-                  placeholder="SIM # (10+ digits)"
+                  placeholder="SIM # (10–22 digits)"
                   value={onboardSim}
-                  onChange={(e) => setOnboardSim(e.target.value)}
+                  onChange={(e) => setOnboardSim(sanitizeDigitsInput(e.target.value, 22))}
                   className="vt-pill-input flex-1 px-3 py-1.5 text-xs"
                 />
                 <button
@@ -671,8 +695,8 @@ export default function AccountAndDiagView({
               </div>
             ) : (
               <div className="max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-vt-line p-2.5">
-                {visiblePackets.map((pkt) => (
-                  <div key={pkt.id} className="border-b border-vt-line pb-1.5 text-[11px] last:border-0">
+                {visiblePackets.map((pkt, idx) => (
+                  <div key={`${pkt.id}-${idx}`} className="border-b border-vt-line pb-1.5 text-[11px] last:border-0">
                     <div className="flex items-center justify-between font-bold text-vt-ink">
                       <span>
                         {pkt.protocol} :{pkt.port} · IMEI {pkt.imei || '—'}

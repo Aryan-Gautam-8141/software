@@ -20,13 +20,16 @@ import {
   Wrench,
 } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import type { ReportCatalogGroup, ScheduledReport, Vehicle } from '@/lib/types';
+import type { ReportCatalogGroup, ScheduledReport, TollRecord, Vehicle, VehicleExpense } from '@/lib/types';
 import { apiFetch, getApiUrl, getAuthToken } from '@/lib/api';
 import { exportTextFile } from '@/lib/nativeBridge';
+import { isValidEmail, isValidIndianPhone } from '@/lib/validation';
 
 interface ReportsViewProps {
   reportCatalog: ReportCatalogGroup[];
   vehicles: Vehicle[];
+  expenses?: VehicleExpense[];
+  tolls?: TollRecord[];
   scheduledReports: ScheduledReport[];
   initialReportKey?: string | null;
   onConsumeInitialReport?: () => void;
@@ -60,6 +63,8 @@ function localIstDateStr(daysAgo = 0): string {
 export default function ReportsView({
   reportCatalog,
   vehicles,
+  expenses = [],
+  tolls = [],
   scheduledReports,
   initialReportKey,
   onConsumeInitialReport,
@@ -98,12 +103,6 @@ export default function ReportsView({
   const [schedSaving, setSchedSaving] = useState(false);
   const [schedError, setSchedError] = useState('');
 
-  const [phase3, setPhase3] = useState<{
-    ev: { count: number; avgSocPct: number; chargingCount: number };
-    coldChain: { count: number; breachCount: number };
-    fuel: { consumedL: number; fillL: number; theftDropL: number };
-    cost: { operatingCostInr: number; costPerKmInr: number };
-  } | null>(null);
   const [phase3Error, setPhase3Error] = useState('');
 
   useEffect(() => {
@@ -151,15 +150,10 @@ export default function ReportsView({
   const dateRangeInvalid = Boolean(fromDate && toDate && fromDate > toDate);
 
   const loadPhase3 = useCallback(() => {
+    // Phase-3 analytics cards are now computed live via useMemo from the exact same
+    // scopedVehicles + expenses + tolls props as the KPI tiles & chart (zero stale drift!).
     setPhase3Error('');
-    apiFetch<NonNullable<typeof phase3>>('/api/analytics/phase3')
-      .then(setPhase3)
-      .catch((err) => setPhase3Error(err instanceof Error ? err.message : 'Unable to load fleet analytics.'));
   }, []);
-
-  useEffect(() => {
-    loadPhase3();
-  }, [loadPhase3]);
 
   const loadReport = useCallback(() => {
     if (dateRangeInvalid) {
@@ -233,24 +227,99 @@ export default function ReportsView({
     }
   };
 
-  // Scope KPI tiles & bar chart to the selected vehicle filter!
+  // Pure mathematical KPI calculations scoped identically across KPI tiles, Phase-3 cards & Chart!
   const scopedVehicles = useMemo(
     () => (selectedVehicle === 'ALL' ? vehicles : vehicles.filter((v) => v.id === selectedVehicle)),
     [vehicles, selectedVehicle]
   );
 
+  const scopedRegSet = useMemo(
+    () => new Set(scopedVehicles.map((v) => v.regNumber.toUpperCase())),
+    [scopedVehicles]
+  );
+
+  const scopedExpenses = useMemo(() => {
+    const fromMs = fromDate ? new Date(`${fromDate}T00:00:00.000+05:30`).getTime() : NaN;
+    const toMs = toDate ? new Date(`${toDate}T23:59:59.999+05:30`).getTime() : NaN;
+    return expenses.filter((e) => {
+      if (selectedVehicle !== 'ALL' && e.vehicleId !== selectedVehicle) return false;
+      const ms = new Date(`${e.spentAt}T12:00:00.000+05:30`).getTime();
+      if (!Number.isNaN(fromMs) && !Number.isNaN(ms) && ms < fromMs) return false;
+      if (!Number.isNaN(toMs) && !Number.isNaN(ms) && ms > toMs) return false;
+      return true;
+    });
+  }, [expenses, selectedVehicle, fromDate, toDate]);
+
+  const scopedTolls = useMemo(() => {
+    const fromMs = fromDate ? new Date(`${fromDate}T00:00:00.000+05:30`).getTime() : NaN;
+    const toMs = toDate ? new Date(`${toDate}T23:59:59.999+05:30`).getTime() : NaN;
+    return tolls.filter((t) => {
+      if (selectedVehicle !== 'ALL' && !scopedRegSet.has(t.vehicleReg.toUpperCase())) return false;
+      const ms = new Date(t.passedAt).getTime();
+      if (!Number.isNaN(fromMs) && !Number.isNaN(ms) && ms < fromMs) return false;
+      if (!Number.isNaN(toMs) && !Number.isNaN(ms) && ms > toMs) return false;
+      return true;
+    });
+  }, [tolls, selectedVehicle, scopedRegSet, fromDate, toDate]);
+
   const totalKm = scopedVehicles.reduce((s, v) => s + v.todayKm, 0);
-  const totalMovingHrs = scopedVehicles.reduce((s, v) => s + v.todayMovingMin, 0) / 60;
-  const totalIdleHrs = scopedVehicles.reduce((s, v) => s + v.todayIdleMin, 0) / 60;
-  const totalParkedHrs = scopedVehicles.reduce((s, v) => s + v.todayParkedMin, 0) / 60;
+  const totalMovingMin = scopedVehicles.reduce((s, v) => s + v.todayMovingMin, 0);
+  const totalIdleMin = scopedVehicles.reduce((s, v) => s + v.todayIdleMin, 0);
+  const totalParkedMin = scopedVehicles.reduce((s, v) => s + v.todayParkedMin, 0);
+  const totalMovingHrs = totalMovingMin / 60;
+  const totalIdleHrs = totalIdleMin / 60;
+  const totalParkedHrs = totalParkedMin / 60;
   const overspeedCount = scopedVehicles.filter((v) => v.overspeedKm > 0).length;
   const acActive = scopedVehicles.filter((v) => v.telemetry.acOn).length;
 
-  const chartData = scopedVehicles.slice(0, 12).map((v) => ({
-    name: v.regNumber.replace(/\s+/g, '').slice(-6),
-    km: Number(v.todayKm.toFixed(1)),
-    maxSpd: Math.round(v.maxSpeedKmph),
-  }));
+  // Live mathematical Phase-3 analytics (never stale vs live KPI totalKm!)
+  const livePhase3 = useMemo(() => {
+    const evVehicles = scopedVehicles.filter((v) => v.category === 'EV' || typeof v.telemetry.socPct === 'number');
+    const fuelVehicles = scopedVehicles.filter((v) => v.category !== 'EV');
+    const coldChainVehicles = scopedVehicles.filter((v) => typeof v.telemetry.tempC === 'number' && v.category === 'TEMP_VAN');
+    const consumedL = Number(fuelVehicles.reduce((s, v) => s + v.fuelConsumedL, 0).toFixed(1));
+    const fillL = Number(fuelVehicles.reduce((s, v) => s + v.fuelFillL, 0).toFixed(1));
+    const theftDropL = Number(fuelVehicles.reduce((s, v) => s + v.fuelTheftL, 0).toFixed(1));
+    const fuelKm = fuelVehicles.reduce((s, v) => s + v.todayKm, 0);
+    const totalExp = scopedExpenses.reduce((s, e) => s + e.amountInr, 0);
+    const totalToll = scopedTolls.reduce((s, t) => s + t.amountInr, 0);
+    const operatingCostInr = Number((totalExp + totalToll).toFixed(2));
+    return {
+      ev: {
+        count: evVehicles.length,
+        avgSocPct: evVehicles.length
+          ? Math.round(evVehicles.reduce((s, v) => s + (v.telemetry.socPct ?? v.telemetry.batteryPct), 0) / evVehicles.length)
+          : 0,
+        chargingCount: evVehicles.filter((v) => v.telemetry.charging).length,
+      },
+      coldChain: {
+        count: coldChainVehicles.length,
+        breachCount: coldChainVehicles.filter((v) => (v.telemetry.tempC ?? 0) > 8).length,
+      },
+      fuel: {
+        consumedL,
+        fillL,
+        theftDropL,
+        avgMileageKmpl: consumedL >= 0.5 && fuelKm >= 0.5 ? Number((fuelKm / consumedL).toFixed(1)) : 0,
+      },
+      cost: {
+        operatingCostInr,
+        costPerKmInr: totalKm > 0 ? Number((operatingCostInr / totalKm).toFixed(2)) : 0,
+      },
+    };
+  }, [scopedVehicles, scopedExpenses, scopedTolls, totalKm]);
+
+  // Include ALL scoped vehicles in chart (removed silent .slice(0, 12) truncation!)
+  const chartData = useMemo(
+    () =>
+      scopedVehicles.map((v) => ({
+        name: v.regNumber.replace(/\s+/g, '').slice(-6),
+        fullReg: v.regNumber,
+        km: Number(v.todayKm.toFixed(1)),
+        maxSpd: Math.round(v.maxSpeedKmph),
+      })),
+    [scopedVehicles]
+  );
 
   const kpiTiles = [
     { label: 'KM Report', value: `${totalKm.toFixed(1)} km` },
@@ -269,6 +338,409 @@ export default function ReportsView({
     if (!q) return reportData.rows;
     return reportData.rows.filter((row) => row.some((cell) => String(cell ?? '').toLowerCase().includes(q)));
   }, [reportData.rows, tableQuery]);
+
+  // Dynamic mathematically computed summary strip for ANY of the 26 selected report categories!
+  const activeReportStats = useMemo(() => {
+    const cols = reportData.columns;
+    const rows = filteredRows;
+    const stats: { label: string; value: string; tone?: string }[] = [
+      { label: 'Records', value: String(rows.length) },
+    ];
+    const colIdx = (match: RegExp) => cols.findIndex((c) => match.test(c));
+    const numVal = (raw: unknown) => {
+      const n = Number(String(raw ?? '').replace(/[^0-9.\-]/g, ''));
+      return Number.isFinite(n) ? n : NaN;
+    };
+
+    const amountIdx = colIdx(/Total \(₹\)|Amount \(₹\)/i);
+    if (amountIdx !== -1 && rows.length > 0) {
+      const sum = rows.reduce((s, r) => s + (Number.isFinite(numVal(r[amountIdx])) ? numVal(r[amountIdx]) : 0), 0);
+      stats.push({ label: 'Total Amount', value: `₹${Math.round(sum).toLocaleString('en-IN')}`, tone: 'text-[#1976d2]' });
+    }
+    const gstIdx = colIdx(/GST \(₹\)/i);
+    if (gstIdx !== -1 && rows.length > 0) {
+      const sum = rows.reduce((s, r) => s + (Number.isFinite(numVal(r[gstIdx])) ? numVal(r[gstIdx]) : 0), 0);
+      stats.push({ label: 'Total GST', value: `₹${Math.round(sum).toLocaleString('en-IN')}` });
+    }
+    const distIdx = colIdx(/^(Today|Distance) \(km\)/i);
+    if (distIdx !== -1 && rows.length > 0) {
+      const sum = rows.reduce((s, r) => s + (Number.isFinite(numVal(r[distIdx])) ? numVal(r[distIdx]) : 0), 0);
+      stats.push({ label: 'Sum Distance', value: `${sum.toFixed(1)} km`, tone: 'text-vt-green' });
+    }
+    const stopsIdx = colIdx(/No\. of Stops|^Stops$/i);
+    if (stopsIdx !== -1 && rows.length > 0) {
+      const sum = rows.reduce((s, r) => s + (Number.isFinite(numVal(r[stopsIdx])) ? numVal(r[stopsIdx]) : 0), 0);
+      stats.push({ label: 'Total Stops', value: String(Math.round(sum)) });
+    }
+    const ovrIdx = colIdx(/Overspeed \(km\)/i);
+    if (ovrIdx !== -1 && rows.length > 0) {
+      const sum = rows.reduce((s, r) => s + (Number.isFinite(numVal(r[ovrIdx])) ? numVal(r[ovrIdx]) : 0), 0);
+      stats.push({ label: 'Overspeed KM', value: `${sum.toFixed(1)} km`, tone: sum > 0 ? 'text-vt-orange' : undefined });
+    }
+    const ragIdx = colIdx(/R\.A\.G\. Score/i);
+    if (ragIdx !== -1 && rows.length > 0) {
+      const vals = rows.map((r) => numVal(r[ragIdx])).filter(Number.isFinite);
+      if (vals.length > 0) {
+        stats.push({ label: 'Avg R.A.G. Score', value: `${Math.round(vals.reduce((a, b) => a + b, 0) / vals.length)}/100`, tone: 'text-vt-green' });
+      }
+    }
+    const fuelConsIdx = colIdx(/^Consumed \(L\)$/i);
+    if (fuelConsIdx !== -1 && rows.length > 0) {
+      const sum = rows.reduce((s, r) => s + (Number.isFinite(numVal(r[fuelConsIdx])) ? numVal(r[fuelConsIdx]) : 0), 0);
+      stats.push({ label: 'Fuel Consumed', value: `${sum.toFixed(1)} L`, tone: 'text-vt-orange' });
+    }
+    const visitsIdx = colIdx(/Visits Today/i);
+    if (visitsIdx !== -1 && rows.length > 0) {
+      const sum = rows.reduce((s, r) => s + (Number.isFinite(numVal(r[visitsIdx])) ? numVal(r[visitsIdx]) : 0), 0);
+      stats.push({ label: 'Total Visits', value: String(Math.round(sum)), tone: 'text-vt-green' });
+    }
+    const statusIdx = colIdx(/^Status$/i);
+    if (statusIdx !== -1 && rows.length > 0) {
+      const counts = new Map<string, number>();
+      for (const r of rows) {
+        const k = String(r[statusIdx] ?? '').toUpperCase();
+        if (k) counts.set(k, (counts.get(k) || 0) + 1);
+      }
+      Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .forEach(([k, v]) => {
+          stats.push({
+            label: k.replace(/_/g, ' '),
+            value: String(v),
+            tone: /EXPIRED|REJECTED|CRITICAL|OPEN|NO_DATA/.test(k) ? 'text-red-600' : /VALID|PAID|COMPLETED|RESOLVED|MOVING|SENT/.test(k) ? 'text-vt-green' : 'text-vt-orange',
+          });
+        });
+    }
+    const navicIdx = colIdx(/^NavIC$/i);
+    if (navicIdx !== -1 && rows.length > 0) {
+      const yes = rows.filter((r) => String(r[navicIdx]).toUpperCase() === 'YES').length;
+      stats.push({ label: 'NavIC Enabled', value: `${yes}/${rows.length}`, tone: 'text-vt-green' });
+    }
+    return stats.slice(0, 6);
+  }, [reportData.columns, filteredRows]);
+
+  // Dynamic mathematically derived chart spec for ALL 26 report categories!
+  const activeChart = useMemo<{
+    title: string;
+    subtitle: string;
+    data: Record<string, string | number>[];
+    series: { key: string; name: string; color: string; yAxis?: 'left' | 'right' }[];
+    dualAxis?: boolean;
+  }>(() => {
+    const cols = reportData.columns;
+    const rows = filteredRows;
+    const colIdx = (match: RegExp) => cols.findIndex((c) => match.test(c));
+    const numVal = (raw: unknown) => {
+      const n = Number(String(raw ?? '').replace(/[^0-9.\-]/g, ''));
+      return Number.isFinite(n) ? n : 0;
+    };
+    const shortLabel = (raw: unknown) => {
+      const s = String(raw ?? '—');
+      return s.length > 14 ? s.replace(/\s+/g, '').slice(-8) : s;
+    };
+    const countBy = (idx: number, label = 'Count') => {
+      if (idx === -1) return [];
+      const map = new Map<string, number>();
+      for (const r of rows) {
+        const k = String(r[idx] ?? 'Unknown').trim() || 'Unknown';
+        map.set(k, (map.get(k) || 0) + 1);
+      }
+      return Array.from(map.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 15)
+        .map(([name, val]) => ({ name: name.replace(/_/g, ' '), [label]: val }));
+    };
+    const sumBy = (keyIdx: number, valIdx: number, valKey: string) => {
+      if (keyIdx === -1 || valIdx === -1) return [];
+      const map = new Map<string, number>();
+      for (const r of rows) {
+        const k = shortLabel(r[keyIdx]);
+        map.set(k, Number(((map.get(k) || 0) + numVal(r[valIdx])).toFixed(2)));
+      }
+      return Array.from(map.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 15)
+        .map(([name, val]) => ({ name, [valKey]: val }));
+    };
+
+    switch (selectedKey) {
+      case 'daywise_distance':
+        return {
+          title: `Today Distance (km) & Max Speed (km/h) — ${selectedVehicle === 'ALL' ? `All Fleet (${chartData.length})` : scopedVehicles[0]?.regNumber || 'Vehicle'}`,
+          subtitle: 'Dual axis: km (left) · km/h (right)',
+          data: chartData,
+          series: [
+            { key: 'km', name: 'Distance (km)', color: '#0e7a3d', yAxis: 'left' },
+            { key: 'maxSpd', name: 'Max Speed (km/h)', color: '#f2790d', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'trip_summary':
+        return {
+          title: 'Moving vs Parked Time (min) per Vehicle',
+          subtitle: 'Minutes from live IST trip counters',
+          data: scopedVehicles.map((v) => ({
+            name: v.regNumber.replace(/\s+/g, '').slice(-6),
+            moving: Math.round(v.todayMovingMin),
+            parked: Math.round(v.todayParkedMin),
+          })),
+          series: [
+            { key: 'moving', name: 'Moving (min)', color: '#0e7a3d' },
+            { key: 'parked', name: 'Parked (min)', color: '#1976d2' },
+          ],
+        };
+      case 'stoppage_idle':
+        return {
+          title: 'Idle % of Active Time & Stop Count per Vehicle',
+          subtitle: 'Dual axis: Idle % (left) · Stops (right)',
+          data: scopedVehicles.map((v) => {
+            const activeMin = v.todayMovingMin + v.todayIdleMin;
+            return {
+              name: v.regNumber.replace(/\s+/g, '').slice(-6),
+              idlePct: activeMin > 0 ? Number(((v.todayIdleMin / activeMin) * 100).toFixed(1)) : 0,
+              stops: v.stopsCount,
+            };
+          }),
+          series: [
+            { key: 'idlePct', name: 'Idle % of Active', color: '#f2790d', yAxis: 'left' },
+            { key: 'stops', name: 'No. of Stops', color: '#1976d2', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'speed_vs_distance':
+        return {
+          title: 'Avg vs Max Speed (km/h) & Overspeed Distance (km)',
+          subtitle: 'Dual axis: km/h (left) · Overspeed km (right)',
+          data: scopedVehicles.map((v) => ({
+            name: v.regNumber.replace(/\s+/g, '').slice(-6),
+            avgSpd: Math.round(v.avgSpeedKmph),
+            maxSpd: Math.round(v.maxSpeedKmph),
+            ovrKm: Number(v.overspeedKm.toFixed(1)),
+          })),
+          series: [
+            { key: 'avgSpd', name: 'Avg Speed (km/h)', color: '#0e7a3d', yAxis: 'left' },
+            { key: 'maxSpd', name: 'Max Speed (km/h)', color: '#f2790d', yAxis: 'left' },
+            { key: 'ovrKm', name: 'Overspeed (km)', color: '#dc2626', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'object_status':
+        return {
+          title: 'Signal Fix Age (seconds) by Vehicle',
+          subtitle: 'Live time since last packet received',
+          data: rows.map((r) => ({ name: shortLabel(r[colIdx(/^Vehicle$/i)]), age: numVal(r[colIdx(/Fix Age/i)]) })),
+          series: [{ key: 'age', name: 'Fix Age (s)', color: '#1976d2' }],
+        };
+      case 'ignition_ac':
+        return {
+          title: 'External Voltage (V) & Backup Battery (%)',
+          subtitle: 'Dual axis: Voltage (left) · Battery % (right)',
+          data: scopedVehicles.map((v) => ({
+            name: v.regNumber.replace(/\s+/g, '').slice(-6),
+            volt: Number(v.telemetry.externalVoltage.toFixed(1)),
+            batt: Math.round(v.telemetry.batteryPct),
+          })),
+          series: [
+            { key: 'volt', name: 'Ext. Voltage (V)', color: '#0e7a3d', yAxis: 'left' },
+            { key: 'batt', name: 'Battery (%)', color: '#1976d2', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'sensor_diagnostics':
+        return {
+          title: 'GPS Satellites & External Voltage (V)',
+          subtitle: 'Dual axis: Satellites (left) · Voltage V (right)',
+          data: scopedVehicles.map((v) => ({
+            name: v.regNumber.replace(/\s+/g, '').slice(-6),
+            sats: v.telemetry.satellites,
+            volt: Number(v.telemetry.externalVoltage.toFixed(1)),
+          })),
+          series: [
+            { key: 'sats', name: 'Satellites', color: '#0e7a3d', yAxis: 'left' },
+            { key: 'volt', name: 'Ext. Voltage (V)', color: '#f2790d', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'fuel_fill_drain':
+        return {
+          title: 'Fuel Consumed, Filled & Theft/Drop (L) — Non-EV',
+          subtitle: 'EV vehicles excluded automatically',
+          data: scopedVehicles
+            .filter((v) => v.category !== 'EV')
+            .map((v) => ({
+              name: v.regNumber.replace(/\s+/g, '').slice(-6),
+              used: Number(v.fuelConsumedL.toFixed(1)),
+              filled: Number(v.fuelFillL.toFixed(1)),
+              theft: Number(v.fuelTheftL.toFixed(1)),
+            })),
+          series: [
+            { key: 'used', name: 'Consumed (L)', color: '#f2790d' },
+            { key: 'filled', name: 'Filled (L)', color: '#0e7a3d' },
+            { key: 'theft', name: 'Theft/Drop (L)', color: '#dc2626' },
+          ],
+        };
+      case 'temperature_coldchain':
+        return {
+          title: 'Cold-Chain Temperature (°C) & Humidity (%)',
+          subtitle: 'Dual axis: °C (left) · Humidity % (right)',
+          data: scopedVehicles
+            .filter((v) => typeof v.telemetry.tempC === 'number')
+            .map((v) => ({
+              name: v.regNumber.replace(/\s+/g, '').slice(-6),
+              temp: Number(v.telemetry.tempC?.toFixed(1) ?? 0),
+              hum: v.telemetry.humidityPct ?? 0,
+            })),
+          series: [
+            { key: 'temp', name: 'Temp (°C)', color: '#0284c7', yAxis: 'left' },
+            { key: 'hum', name: 'Humidity (%)', color: '#0e7a3d', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'ev_bms':
+        return {
+          title: 'EV / BMS State of Charge (%) & Voltage (V)',
+          subtitle: 'Dual axis: SOC % (left) · Voltage V (right)',
+          data: scopedVehicles
+            .filter((v) => v.category === 'EV' || typeof v.telemetry.socPct === 'number')
+            .map((v) => ({
+              name: v.regNumber.replace(/\s+/g, '').slice(-6),
+              soc: v.telemetry.socPct ?? v.telemetry.batteryPct,
+              volt: Number(v.telemetry.externalVoltage.toFixed(1)),
+            })),
+          series: [
+            { key: 'soc', name: 'SOC (%)', color: '#0e7a3d', yAxis: 'left' },
+            { key: 'volt', name: 'Voltage (V)', color: '#1976d2', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'driver_rag':
+        return {
+          title: 'Driver R.A.G. Safety Score (0–100) & Risk Events',
+          subtitle: 'Formula: 100 − Harsh×3 − Rapid×2 − Overspeed×2',
+          data: rows.map((r) => ({
+            name: String(r[colIdx(/^Driver$/i)] ?? '—').split(' ')[0],
+            score: numVal(r[colIdx(/R\.A\.G\. Score/i)]),
+            events:
+              numVal(r[colIdx(/Harsh Brake/i)]) +
+              numVal(r[colIdx(/Rapid Accel/i)]) +
+              numVal(r[colIdx(/Overspeed/i)]),
+          })),
+          series: [
+            { key: 'score', name: 'R.A.G. Score', color: '#0e7a3d', yAxis: 'left' },
+            { key: 'events', name: 'Total Incidents', color: '#dc2626', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'driver_activity':
+        return {
+          title: 'Assigned Vehicle Distance (km) by Driver',
+          subtitle: 'Live today km of each driver’s assigned vehicle',
+          data: rows.map((r) => ({
+            name: String(r[colIdx(/^Driver$/i)] ?? '—').split(' ')[0],
+            km: numVal(r[colIdx(/Today \(km\)/i)]),
+          })),
+          series: [{ key: 'km', name: 'Today (km)', color: '#0e7a3d' }],
+        };
+      case 'alert_summary':
+      case 'overspeed_summary':
+      case 'video_adas_dms':
+        return {
+          title: `${selectedMeta?.label || 'Alerts'} — Count by Vehicle`,
+          subtitle: 'Grouped from filtered report rows',
+          data: countBy(colIdx(/^Vehicle$/i), 'count'),
+          series: [{ key: 'count', name: 'Alert Count', color: selectedKey === 'video_adas_dms' ? '#7c3aed' : '#dc2626' }],
+        };
+      case 'geofence_inout':
+        return {
+          title: 'Geofence Assigned Vehicles & Tolerance (m)',
+          subtitle: 'Dual axis: Assigned Vehicles (left) · Tolerance m (right)',
+          data: rows.map((r) => ({
+            name: shortLabel(r[colIdx(/^Geofence$/i)]),
+            assigned: numVal(r[colIdx(/^Assigned$/i)]),
+            tol: numVal(r[colIdx(/Tolerance/i)]),
+          })),
+          series: [
+            { key: 'assigned', name: 'Assigned Vehicles', color: '#0e7a3d', yAxis: 'left' },
+            { key: 'tol', name: 'Tolerance (m)', color: '#f2790d', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+      case 'poi_visit':
+        return {
+          title: 'POI Visits Today',
+          subtitle: 'Total arrivals per saved landmark',
+          data: rows.map((r) => ({
+            name: shortLabel(r[colIdx(/^POI Name$/i)]),
+            visits: numVal(r[colIdx(/Visits Today/i)]),
+          })),
+          series: [{ key: 'visits', name: 'Visits Today', color: '#0e7a3d' }],
+        };
+      case 'documents_expiry':
+      case 'command_logs':
+      case 'technician_jobs':
+      case 'support_tickets':
+        return {
+          title: `${selectedMeta?.label || selectedKey} — Breakdown by Status`,
+          subtitle: 'Counted live from filtered report rows',
+          data: countBy(colIdx(/^Status$/i), 'count'),
+          series: [{ key: 'count', name: 'Records', color: '#1976d2' }],
+        };
+      case 'ais140_certificates':
+        return {
+          title: 'AIS-140 Fitment Certificates by RTO Code',
+          subtitle: 'Counted live from issued certificates',
+          data: countBy(colIdx(/^RTO$/i), 'count'),
+          series: [{ key: 'count', name: 'Certificates', color: '#0e7a3d' }],
+        };
+      case 'coin_banking':
+        return {
+          title: 'Coin & Wallet Ledger Total by Transaction Type',
+          subtitle: 'Summed mathematically from ledger rows',
+          data: sumBy(colIdx(/^Type$/i), colIdx(/^Amount$/i), 'amount'),
+          series: [{ key: 'amount', name: 'Total Amount', color: '#f2790d' }],
+        };
+      case 'subscription_billing':
+        return {
+          title: 'Invoice Total (₹) & GST (₹)',
+          subtitle: 'Actual billed INR per invoice',
+          data: rows.map((r) => ({
+            name: shortLabel(r[colIdx(/^Invoice #$/i)]),
+            total: numVal(r[colIdx(/Total \(₹\)/i)]),
+            gst: numVal(r[colIdx(/GST \(₹\)/i)]),
+          })),
+          series: [
+            { key: 'total', name: 'Total (₹)', color: '#0e7a3d' },
+            { key: 'gst', name: 'GST (₹)', color: '#1976d2' },
+          ],
+        };
+      case 'toll_summary':
+        return {
+          title: 'FASTag Toll Spend (₹) by Vehicle',
+          subtitle: 'Summed mathematically from filtered toll crossings',
+          data: sumBy(colIdx(/^Vehicle$/i), colIdx(/Amount \(₹\)/i), 'amount'),
+          series: [{ key: 'amount', name: 'Toll (₹)', color: '#1976d2' }],
+        };
+      case 'expense_summary':
+        return {
+          title: 'Vehicle Expenses (₹) by Category',
+          subtitle: 'Summed mathematically from filtered expense logs',
+          data: sumBy(colIdx(/^Category$/i), colIdx(/Amount \(₹\)/i), 'amount'),
+          series: [{ key: 'amount', name: 'Amount (₹)', color: '#f2790d' }],
+        };
+      default:
+        return {
+          title: `Today Distance (km) & Max Speed (km/h) — ${selectedVehicle === 'ALL' ? `All Fleet (${chartData.length})` : scopedVehicles[0]?.regNumber || 'Vehicle'}`,
+          subtitle: 'Dual axis: km (left) · km/h (right)',
+          data: chartData,
+          series: [
+            { key: 'km', name: 'Distance (km)', color: '#0e7a3d', yAxis: 'left' },
+            { key: 'maxSpd', name: 'Max Speed (km/h)', color: '#f2790d', yAxis: 'right' },
+          ],
+          dualAxis: true,
+        };
+    }
+  }, [selectedKey, selectedMeta?.label, reportData.columns, filteredRows, scopedVehicles, selectedVehicle, chartData]);
 
   const applyDatePreset = (preset: 'TODAY' | 'YESTERDAY' | 'LAST7' | 'CLEAR') => {
     if (preset === 'TODAY') {
@@ -562,61 +1034,89 @@ export default function ReportsView({
               ))}
             </div>
 
-            {/* Phase 3: EV / BMS, Cold-Chain, Fuel & Cost-per-KM Strip */}
+            {/* Phase 3: EV / BMS, Cold-Chain, Fuel & Cost-per-KM Strip (live pure math!) */}
             {phase3Error ? (
               <div className="rounded-xl border border-vt-orange/30 bg-vt-orangeSoft px-3 py-2 text-xs font-semibold text-[#9a4600]">
                 Fleet analytics unavailable: {phase3Error}
               </div>
             ) : (
-              phase3 && (
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                  <div className="vt-card p-3">
-                    <div className="text-[10px] font-bold uppercase text-vt-muted">EV / BMS Fleet</div>
-                    <div className="font-display text-sm font-extrabold text-vt-green">{phase3.ev.avgSocPct}% Avg SOC</div>
-                    <div className="text-[10px] text-vt-muted">{phase3.ev.count} EVs · {phase3.ev.chargingCount} charging</div>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="vt-card p-3">
+                  <div className="text-[10px] font-bold uppercase text-vt-muted">EV / BMS Fleet</div>
+                  <div className="font-display text-sm font-extrabold text-vt-green">{livePhase3.ev.avgSocPct}% Avg SOC</div>
+                  <div className="text-[10px] text-vt-muted">{livePhase3.ev.count} EVs · {livePhase3.ev.chargingCount} charging</div>
+                </div>
+                <div className="vt-card p-3">
+                  <div className="text-[10px] font-bold uppercase text-vt-muted">Cold-Chain Reefer</div>
+                  <div className={`font-display text-sm font-extrabold ${livePhase3.coldChain.breachCount > 0 ? 'text-red-600' : 'text-[#0284c7]'}`}>
+                    {livePhase3.coldChain.breachCount} Breaches
                   </div>
-                  <div className="vt-card p-3">
-                    <div className="text-[10px] font-bold uppercase text-vt-muted">Cold-Chain Reefer</div>
-                    <div className={`font-display text-sm font-extrabold ${phase3.coldChain.breachCount > 0 ? 'text-red-600' : 'text-[#0284c7]'}`}>
-                      {phase3.coldChain.breachCount} Breaches
-                    </div>
-                    <div className="text-[10px] text-vt-muted">{phase3.coldChain.count} temp-monitored</div>
-                  </div>
-                  <div className="vt-card p-3">
-                    <div className="text-[10px] font-bold uppercase text-vt-muted">Fuel Balance</div>
-                    <div className="font-display text-sm font-extrabold text-vt-orange">{phase3.fuel.consumedL} L used</div>
-                    <div className="text-[10px] text-vt-muted">Fill {phase3.fuel.fillL} L · Drop {phase3.fuel.theftDropL} L</div>
-                  </div>
-                  <div className="vt-card p-3">
-                    <div className="text-[10px] font-bold uppercase text-vt-muted">Operating Cost</div>
-                    <div className="font-display text-sm font-extrabold text-[#1976d2] dark:text-blue-400">₹{phase3.cost.costPerKmInr}/km</div>
-                    <div className="text-[10px] text-vt-muted">Total ₹{phase3.cost.operatingCostInr.toLocaleString('en-IN')}</div>
+                  <div className="text-[10px] text-vt-muted">{livePhase3.coldChain.count} temp-monitored</div>
+                </div>
+                <div className="vt-card p-3">
+                  <div className="text-[10px] font-bold uppercase text-vt-muted">Fuel Balance (Non-EV)</div>
+                  <div className="font-display text-sm font-extrabold text-vt-orange">{livePhase3.fuel.consumedL} L used</div>
+                  <div className="text-[10px] text-vt-muted">
+                    Fill {livePhase3.fuel.fillL} L · Drop {livePhase3.fuel.theftDropL} L
+                    {livePhase3.fuel.avgMileageKmpl > 0 ? ` · ${livePhase3.fuel.avgMileageKmpl} km/L` : ''}
                   </div>
                 </div>
-              )
+                <div className="vt-card p-3">
+                  <div className="text-[10px] font-bold uppercase text-vt-muted">Operating Cost</div>
+                  <div className="font-display text-sm font-extrabold text-[#1976d2] dark:text-blue-400">₹{livePhase3.cost.costPerKmInr.toFixed(2)}/km</div>
+                  <div className="text-[10px] text-vt-muted">
+                    Total ₹{livePhase3.cost.operatingCostInr.toLocaleString('en-IN')} ÷ {totalKm.toFixed(1)} km
+                  </div>
+                </div>
+              </div>
             )}
 
-            {/* Interactive Recharts Speed & Distance Chart (scoped!) */}
+            {/* Dynamic Recharts Graph — reflects the currently selected Report Category! */}
             <div className="vt-card p-4">
-              <div className="mb-2 text-xs font-bold text-vt-ink">
-                Today Distance (km) &amp; Max Speed (km/h) — {selectedVehicle === 'ALL' ? 'Fleet' : scopedVehicles[0]?.regNumber}
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-vt-ink">{activeChart.title}</div>
+                <span className="text-[10px] font-semibold text-vt-muted">{activeChart.subtitle}</span>
               </div>
-              <div className="h-52 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={chartData}>
-                    <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-                    <XAxis dataKey="name" tick={{ fontSize: 10 }} />
-                    <YAxis tick={{ fontSize: 10 }} />
-                    <Tooltip />
-                    <Legend wrapperStyle={{ fontSize: 11 }} />
-                    <Bar dataKey="km" name="Distance (km)" fill="#0e7a3d" radius={[6, 6, 0, 0]} />
-                    <Bar dataKey="maxSpd" name="Max Speed (km/h)" fill="#f2790d" radius={[6, 6, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
+              {activeChart.data.length === 0 ? (
+                <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-vt-line bg-vt-surface2/50 text-xs text-vt-muted">
+                  No data available to chart for the current filters.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <div className="h-56" style={{ minWidth: activeChart.data.length > 14 ? `${activeChart.data.length * 52}px` : '100%' }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={activeChart.data}>
+                        <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
+                        <XAxis
+                          dataKey="name"
+                          tick={{ fontSize: 10 }}
+                          interval={0}
+                          angle={activeChart.data.length > 10 ? -20 : 0}
+                          textAnchor={activeChart.data.length > 10 ? 'end' : 'middle'}
+                          height={activeChart.data.length > 10 ? 44 : 28}
+                        />
+                        <YAxis yAxisId="left" tick={{ fontSize: 10 }} />
+                        {activeChart.dualAxis && <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 10 }} />}
+                        <Tooltip />
+                        <Legend wrapperStyle={{ fontSize: 11 }} />
+                        {activeChart.series.map((s) => (
+                          <Bar
+                            key={s.key}
+                            yAxisId={activeChart.dualAxis ? s.yAxis || 'left' : 'left'}
+                            dataKey={s.key}
+                            name={s.name}
+                            fill={s.color}
+                            radius={[6, 6, 0, 0]}
+                          />
+                        ))}
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* Active Report Title + Table Search + Data Table */}
+            {/* Active Report Title + Live Calculated Summary Strip + Table Search + Data Table */}
             <div className="vt-card overflow-hidden">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-vt-line bg-vt-surface2/60 px-3.5 py-2.5">
                 <div>
@@ -642,6 +1142,17 @@ export default function ReportsView({
                   />
                 </div>
               </div>
+
+              {activeReportStats.length > 0 && !loading && (
+                <div className="flex flex-wrap gap-2 border-b border-vt-line bg-vt-card px-3.5 py-2.5">
+                  {activeReportStats.map((st) => (
+                    <div key={st.label} className="rounded-xl border border-vt-line bg-vt-surface2 px-3 py-1.5">
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-vt-muted">{st.label}</div>
+                      <div className={`font-display text-xs font-extrabold ${st.tone || 'text-vt-ink'}`}>{st.value}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="overflow-x-auto">
                 {loading ? (
@@ -673,6 +1184,29 @@ export default function ReportsView({
                         </tr>
                       )}
                     </tbody>
+                    {selectedKey === 'daywise_distance' && filteredRows.length > 0 && !tableQuery.trim() && (
+                      <tfoot className="border-t-2 border-vt-line bg-vt-surface2 font-display text-[11px] font-extrabold text-vt-ink">
+                        <tr>
+                          <td className="px-2.5 py-2.5">TOTAL ({scopedVehicles.length})</td>
+                          <td className="px-2.5 py-2.5">—</td>
+                          <td className="px-2.5 py-2.5">—</td>
+                          <td className="px-2.5 py-2.5 text-[#0e7a3d]">{totalKm.toFixed(1)}</td>
+                          <td className="px-2.5 py-2.5">{Math.round(totalMovingMin)}</td>
+                          <td className="px-2.5 py-2.5">{Math.round(totalIdleMin)}</td>
+                          <td className="px-2.5 py-2.5">{Math.round(totalParkedMin)}</td>
+                          <td className="px-2.5 py-2.5">
+                            {totalMovingMin > 0 ? `${Math.round(totalKm / (totalMovingMin / 60))} km/h` : '0 km/h'}
+                          </td>
+                          <td className="px-2.5 py-2.5">
+                            {Math.round(scopedVehicles.reduce((m, v) => Math.max(m, v.maxSpeedKmph), 0))} km/h
+                          </td>
+                          <td className="px-2.5 py-2.5">
+                            {scopedVehicles.reduce((s, v) => s + v.odometerKm, 0).toFixed(1)}
+                          </td>
+                          <td className="px-2.5 py-2.5">—</td>
+                        </tr>
+                      </tfoot>
+                    )}
                   </table>
                 )}
               </div>
@@ -685,11 +1219,17 @@ export default function ReportsView({
                 e.preventDefault();
                 setSchedError('');
                 if (!schedRecipients.trim()) {
-                  setSchedError('Recipient email or phone is required.');
+                  setSchedError('Recipient email or 10-digit WhatsApp number is required.');
                   return;
                 }
                 if (!schedEmailCh && !schedWaCh) {
                   setSchedError('Select at least one delivery channel.');
+                  return;
+                }
+                const recTokens = schedRecipients.split(',').map((s) => s.trim()).filter(Boolean);
+                const badToken = recTokens.find((t) => !isValidEmail(t) && !isValidIndianPhone(t));
+                if (badToken) {
+                  setSchedError(`Invalid recipient "${badToken}". Enter a valid email or 10-digit mobile number.`);
                   return;
                 }
                 setSchedSaving(true);

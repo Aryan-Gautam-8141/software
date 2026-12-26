@@ -228,8 +228,21 @@ export default function VandeTrackApp() {
   useEffect(() => {
     if (shareToken || isOfflineDemo || !authUser) return;
     const socket = connectSocket();
-    socket.on('connect', () => setWsConnected(true));
+    let hasConnectedOnce = false;
+    socket.on('connect', () => {
+      setWsConnected(true);
+      // After any reconnect, resync live vehicle positions so zero GPS packets are missed
+      if (hasConnectedOnce) {
+        apiFetch<{ vehicles: Vehicle[] }>('/api/vehicles')
+          .then((res) => {
+            setData((prev) => (prev ? { ...prev, vehicles: res.vehicles } : prev));
+          })
+          .catch(() => {});
+      }
+      hasConnectedOnce = true;
+    });
     socket.on('disconnect', () => setWsConnected(false));
+    socket.on('connect_error', () => setWsConnected(false));
 
     socket.on(
       'positions:batch',
@@ -272,11 +285,18 @@ export default function VandeTrackApp() {
     socket.on('alert:new', (alert) => {
       setData((prev) => {
         if (!prev || prev.alerts.some((a) => a.id === alert.id)) return prev;
-        return { ...prev, alerts: [alert, ...prev.alerts] };
+        return { ...prev, alerts: [alert, ...prev.alerts].slice(0, 200) };
       });
       const prefs = alertPrefsRef.current;
-      const now = new Date();
-      const curMin = now.getHours() * 60 + now.getMinutes();
+      const istParts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(new Date());
+      const curH = Number(istParts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
+      const curM = Number(istParts.find((p) => p.type === 'minute')?.value ?? '0');
+      const curMin = curH * 60 + curM;
       const inQuiet = (() => {
         if (!prefs?.quietHoursEnabled) return false;
         const [sh, sm] = (prefs.quietStart || '23:00').split(':').map(Number);
@@ -292,7 +312,10 @@ export default function VandeTrackApp() {
     });
 
     socket.on('gps:raw_packet', (pkt: RawPacket) => {
-      setLivePackets((prev) => [pkt, ...prev].slice(0, 40));
+      setLivePackets((prev) => {
+        if (prev.some((p) => p.id === pkt.id)) return prev;
+        return [pkt, ...prev].slice(0, 40);
+      });
     });
 
     socket.on('announcement:new', (ann: Announcement) => {
@@ -317,6 +340,54 @@ export default function VandeTrackApp() {
       );
     });
 
+    socket.on('alert:updated', (alert: BootstrapPayload['alerts'][0]) => {
+      setData((prev) =>
+        prev ? { ...prev, alerts: prev.alerts.map((a) => (a.id === alert.id ? alert : a)) } : prev
+      );
+    });
+
+    socket.on(
+      'alerts:bulk_ack',
+      ({ status, category, ids }: { status: 'SEEN' | 'RESOLVED'; category: 'STANDARD' | 'AI' | 'ALL'; ids: string[] | null }) => {
+        const idSet = ids ? new Set(ids) : null;
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                alerts: prev.alerts.map((a) => {
+                  if (category !== 'ALL' && a.category !== category) return a;
+                  if (idSet && !idSet.has(a.id)) return a;
+                  return { ...a, ackStatus: status };
+                }),
+              }
+            : prev
+        );
+      }
+    );
+
+    socket.on('alert_rule:saved', (rule: BootstrapPayload['alertRules'][0]) => {
+      setData((prev) => {
+        if (!prev) return prev;
+        const exists = prev.alertRules.some((r) => r.id === rule.id);
+        return {
+          ...prev,
+          alertRules: exists
+            ? prev.alertRules.map((r) => (r.id === rule.id ? rule : r))
+            : [rule, ...prev.alertRules],
+        };
+      });
+    });
+
+    socket.on('alert_rule:deleted', ({ id }: { id: string }) => {
+      setData((prev) =>
+        prev ? { ...prev, alertRules: prev.alertRules.filter((r) => r.id !== id) } : prev
+      );
+    });
+
+    socket.on('alert_preferences:updated', (prefs: AlertPreferences) => {
+      setData((prev) => (prev ? { ...prev, alertPreferences: prefs } : prev));
+    });
+
     socket.on('vehicle:deleted', ({ id }: { id: string }) => {
       setData((prev) =>
         prev ? { ...prev, vehicles: prev.vehicles.filter((v) => v.id !== id) } : prev
@@ -331,6 +402,25 @@ export default function VandeTrackApp() {
       socket.disconnect();
     };
   }, [shareToken, isOfflineDemo, authUser, apiUrlVersion, showToast]);
+
+  // Automatic HTTP polling safety-net whenever WebSocket is disconnected (corporate Wi-Fi / mobile NAT / proxy drops)
+  useEffect(() => {
+    if (shareToken || isOfflineDemo || !authUser || wsConnected) return;
+    let cancelled = false;
+    const poll = () => {
+      apiFetch<{ vehicles: Vehicle[] }>('/api/vehicles')
+        .then((res) => {
+          if (cancelled) return;
+          setData((prev) => (prev ? { ...prev, vehicles: res.vehicles } : prev));
+        })
+        .catch(() => {});
+    };
+    const id = setInterval(poll, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [shareToken, isOfflineDemo, authUser, wsConnected, apiUrlVersion]);
 
   const guardOffline = useCallback(() => {
     if (isOfflineDemo) {
@@ -710,6 +800,8 @@ export default function VandeTrackApp() {
           <ReportsView
             reportCatalog={data.reportCatalog}
             vehicles={data.vehicles}
+            expenses={data.expenses}
+            tolls={data.tolls}
             scheduledReports={data.scheduledReports}
             initialReportKey={pendingReportKey}
             onConsumeInitialReport={() => setPendingReportKey(null)}
@@ -794,8 +886,28 @@ export default function VandeTrackApp() {
                 method: 'POST',
                 body: JSON.stringify(rule),
               });
-              setData((prev) => (prev ? { ...prev, alertRules: [created, ...prev.alertRules] } : prev));
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      alertRules: prev.alertRules.some((r) => r.id === created.id)
+                        ? prev.alertRules.map((r) => (r.id === created.id ? created : r))
+                        : [created, ...prev.alertRules],
+                    }
+                  : prev
+              );
               showToast(`Alert rule "${created.name}" created!`);
+            }}
+            onUpdateRule={async (id, patch) => {
+              if (guardOffline()) return;
+              const updated = await apiFetch<BootstrapPayload['alertRules'][0]>(`/api/alert-rules/${id}`, {
+                method: 'PATCH',
+                body: JSON.stringify(patch),
+              });
+              setData((prev) =>
+                prev ? { ...prev, alertRules: prev.alertRules.map((r) => (r.id === id ? updated : r)) } : prev
+              );
+              showToast(`Rule "${updated.name}" updated & saved!`);
             }}
             onToggleRule={async (id, enabled) => {
               if (guardOffline()) return;
@@ -1392,7 +1504,27 @@ export default function VandeTrackApp() {
 
       {showAddVehicle && (
         <AddVehicleModal
+          tenants={data.tenants}
+          callerAuthorities={authUser?.authorities || []}
           onClose={() => setShowAddVehicle(false)}
+          showToast={showToast}
+          onVehicleCreated={(v) => {
+            setData((prev) =>
+              prev && !prev.vehicles.some((x) => x.id === v.id)
+                ? { ...prev, vehicles: [v, ...prev.vehicles] }
+                : prev
+            );
+          }}
+          onTenantCreated={(t) => {
+            setData((prev) =>
+              prev && !prev.tenants.some((x) => x.id === t.id)
+                ? { ...prev, tenants: [...prev.tenants, t] }
+                : prev
+            );
+          }}
+          onInvoiceCreated={(inv) => {
+            setData((prev) => (prev ? { ...prev, invoices: [inv, ...prev.invoices] } : prev));
+          }}
           onSubmit={async (payload) => {
             const v = await apiFetch<Vehicle>('/api/vehicles', {
               method: 'POST',

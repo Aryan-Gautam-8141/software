@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import net from 'net';
 import os from 'os';
 import type { Server as SocketServer } from 'socket.io';
@@ -187,7 +188,7 @@ export function startGpsTcpListeners(io: SocketServer) {
             if (parsed.ackBuf) socket.write(parsed.ackBuf);
 
             const rec: RawGpsPacket = {
-              id: `pkt-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+              id: `pkt-${crypto.randomUUID().slice(0, 12)}`,
               protocol: 'GT06',
               port: spec.port,
               remoteIp,
@@ -279,7 +280,7 @@ export function startGpsTcpListeners(io: SocketServer) {
             if (parsed.ack) socket.write(parsed.ack);
 
             const rec: RawGpsPacket = {
-              id: `pkt-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+              id: `pkt-${crypto.randomUUID().slice(0, 12)}`,
               protocol: 'AIS140',
               port: spec.port,
               remoteIp,
@@ -418,7 +419,7 @@ export function injectTestPacket(
   const nowIso = new Date().toISOString();
   const sampleAscii = `$PVT,VNDTK,1.0,NR,1,L,${imei},RJ14VT1001,1,221226,090000,${lat.toFixed(5)},N,${lng.toFixed(5)},E,${speedKmph},45,12,210,1.2,0.8,Airtel,1,1,13.1,4.1,0,C,404,10`;
   const rec: RawGpsPacket = {
-    id: `pkt-test-${Date.now()}`,
+    id: `pkt-test-${crypto.randomUUID().slice(0, 12)}`,
     protocol,
     port: protocol === 'AIS140' ? config.ais140Port : config.gt06Port,
     remoteIp: '127.0.0.1 (self-test)',

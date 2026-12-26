@@ -16,7 +16,15 @@ import {
   Waypoints,
   X,
 } from 'lucide-react';
-import type { Announcement, Vehicle } from '@/lib/types';
+import type { Announcement, Invoice, Tenant, Vehicle } from '@/lib/types';
+import VehicleAddWizard from './VehicleAddWizard';
+import {
+  extractPhoneDigits10,
+  isValidIndianPhone,
+  isValidSimNumber,
+  sanitizeDigitsInput,
+  sanitizePhoneInput,
+} from '@/lib/validation';
 
 /* 1. Fleettrack-Style 3×3 Centered Quick-Action Modal */
 export function QuickActionSheetModal({
@@ -264,47 +272,31 @@ export function AddVehicleModal({
   onClose,
   onSubmit,
   onBulkImport,
+  tenants = [],
+  callerAuthorities = [],
+  onVehicleCreated,
+  onTenantCreated,
+  onInvoiceCreated,
+  showToast,
 }: {
   onClose: () => void;
   onSubmit: (payload: Record<string, unknown>) => Promise<void>;
   onBulkImport?: (
     rows: Record<string, unknown>[]
   ) => Promise<{ importedCount: number; errorCount: number; errors?: { row: number; imei?: string; regNumber?: string; error: string }[] }>;
+  tenants?: Tenant[];
+  callerAuthorities?: string[];
+  onVehicleCreated?: (v: Vehicle) => void;
+  onTenantCreated?: (t: Tenant) => void;
+  onInvoiceCreated?: (inv: Invoice) => void;
+  showToast?: (msg: string) => void;
 }) {
   const [mode, setMode] = useState<'SINGLE' | 'BULK'>('SINGLE');
   const [csvText, setCsvText] = useState('regNumber,imei,simNumber,protocol,category,alias\nRJ14 VT 7701,860000000007701,899100007701,AIS140,TRUCK,Jaipur Truck 77');
   const [bulkResult, setBulkResult] = useState('');
   const [bulkErrors, setBulkErrors] = useState<{ row: number; imei?: string; regNumber?: string; error: string }[]>([]);
-  const [form, setForm] = useState({
-    regNumber: '',
-    alias: '',
-    imei: '',
-    simNumber: '',
-    category: 'TRUCK',
-    groupName: 'North Highway',
-    protocol: 'AIS140',
-    simProvider: 'Airtel IoT',
-    simApn: 'airteliot.com',
-    driverName: '',
-    driverPhone: '',
-    isAis140: true,
-  });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setError('');
-    try {
-      await onSubmit(form);
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save vehicle');
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const handleBulkSave = async () => {
     if (!onBulkImport) return;
@@ -342,22 +334,28 @@ export function AddVehicleModal({
 
   return (
     <div className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/55 p-3 backdrop-blur-sm" onClick={onClose}>
-      <form onSubmit={handleSave} className="vt-card max-h-[90vh] w-full max-w-lg overflow-y-auto p-5" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-vt-line pb-3">
-          <h3 className="font-display text-base font-bold text-vt-ink">Register Vehicle &amp; GPS Device</h3>
-          <button type="button" onClick={onClose}><X className="h-5 w-5 text-vt-muted" /></button>
-        </div>
-
-        {onBulkImport && (
-          <div className="mt-3 flex rounded-full border border-vt-line bg-vt-surface2 p-0.5 text-xs font-bold">
-            <button type="button" onClick={() => setMode('SINGLE')} className={`flex-1 rounded-full py-1.5 ${mode === 'SINGLE' ? 'bg-vt-green text-white' : 'text-vt-muted'}`}>
-              Single Vehicle
-            </button>
-            <button type="button" onClick={() => setMode('BULK')} className={`flex-1 rounded-full py-1.5 ${mode === 'BULK' ? 'bg-vt-orange text-white' : 'text-vt-muted'}`}>
-              Bulk CSV Import
+      <div className="vt-card max-h-[92vh] w-full max-w-5xl overflow-y-auto p-5" onClick={(e) => e.stopPropagation()}>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-vt-line pb-3">
+          <div>
+            <h3 className="font-display text-base font-bold text-vt-ink">Vehicle Add</h3>
+            <p className="text-[11px] text-vt-muted">Onboard transporter, device (AIS-140 / GT06), sensors, vehicle &amp; optional billing</p>
+          </div>
+          <div className="flex items-center gap-2">
+            {onBulkImport && (
+              <div className="flex rounded-full border border-vt-line bg-vt-surface2 p-0.5 text-[11px] font-bold">
+                <button type="button" onClick={() => setMode('SINGLE')} className={`rounded-full px-3 py-1 ${mode === 'SINGLE' ? 'bg-vt-green text-white' : 'text-vt-muted'}`}>
+                  7-Tab Wizard
+                </button>
+                <button type="button" onClick={() => setMode('BULK')} className={`rounded-full px-3 py-1 ${mode === 'BULK' ? 'bg-vt-orange text-white' : 'text-vt-muted'}`}>
+                  Bulk CSV
+                </button>
+              </div>
+            )}
+            <button type="button" onClick={onClose} aria-label="Close Vehicle Add modal">
+              <X className="h-5 w-5 text-vt-muted" />
             </button>
           </div>
-        )}
+        </div>
 
         {mode === 'BULK' ? (
           <div className="mt-4 space-y-3">
@@ -380,75 +378,22 @@ export function AddVehicleModal({
             </div>
           </div>
         ) : (
-        <>
-        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <label htmlFor="vt-veh-reg" className="text-[11px] font-bold text-vt-muted">Vehicle Number *</label>
-            <input id="vt-veh-reg" name="regNumber" required value={form.regNumber} onChange={(e) => setForm({ ...form, regNumber: e.target.value })} placeholder="RJ14 VT 9999" className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink" />
+          <div className="mt-2">
+            <VehicleAddWizard
+              tenants={tenants}
+              callerAuthorities={callerAuthorities}
+              onVehicleCreated={(v) => {
+                if (onVehicleCreated) onVehicleCreated(v);
+                else void onSubmit({});
+              }}
+              onTenantCreated={onTenantCreated}
+              onInvoiceCreated={onInvoiceCreated}
+              onClose={onClose}
+              showToast={showToast}
+            />
           </div>
-          <div>
-            <label htmlFor="vt-veh-alias" className="text-[11px] font-bold text-vt-muted">Alias / Nickname</label>
-            <input id="vt-veh-alias" name="alias" value={form.alias} onChange={(e) => setForm({ ...form, alias: e.target.value })} placeholder="Delivery Van 02" className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink" />
-          </div>
-          <div>
-            <label htmlFor="vt-veh-imei" className="text-[11px] font-bold text-vt-muted">IMEI Number (15 digits) *</label>
-            <input id="vt-veh-imei" name="imei" required pattern="\d{15}" title="15-digit numeric IMEI" value={form.imei} onChange={(e) => setForm({ ...form, imei: e.target.value })} placeholder="860000000009999" className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink" />
-          </div>
-          <div>
-            <label htmlFor="vt-veh-sim" className="text-[11px] font-bold text-vt-muted">M2M SIM Number *</label>
-            <input id="vt-veh-sim" name="simNumber" required minLength={10} value={form.simNumber} onChange={(e) => setForm({ ...form, simNumber: e.target.value })} placeholder="899100000999" className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink" />
-          </div>
-          <div>
-            <label htmlFor="vt-veh-cat" className="text-[11px] font-bold text-vt-muted">Category</label>
-            <select id="vt-veh-cat" name="category" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink">
-              {['CAR', 'BIKE', 'TRUCK', 'BUS', 'SCHOOL_BUS', 'EV', 'CAB', 'TEMP_VAN'].map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="vt-veh-proto" className="text-[11px] font-bold text-vt-muted">Protocol (TCP / Traccar Port)</label>
-            <select id="vt-veh-proto" name="protocol" value={form.protocol} onChange={(e) => setForm({ ...form, protocol: e.target.value, isAis140: e.target.value === 'AIS140' })} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink">
-              <option value="AIS140">AIS-140 / VandeTrack VT-140 (:5170)</option>
-              <option value="GT06">Concox / GT06 / Wetrack (:5023)</option>
-              <option value="OBD">OBD 4G Plug</option>
-              <option value="DASHCAM">4G AI Dashcam</option>
-            </select>
-          </div>
-          <div>
-            <label htmlFor="vt-veh-sim-prov" className="text-[11px] font-bold text-vt-muted">SIM Provider</label>
-            <select id="vt-veh-sim-prov" name="simProvider" value={form.simProvider} onChange={(e) => setForm({ ...form, simProvider: e.target.value })} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink">
-              {['Airtel IoT', 'Jio', 'Vi', 'BSNL'].map((p) => <option key={p} value={p}>{p}</option>)}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="vt-veh-sim-apn" className="text-[11px] font-bold text-vt-muted">SIM APN</label>
-            <input id="vt-veh-sim-apn" name="simApn" value={form.simApn} onChange={(e) => setForm({ ...form, simApn: e.target.value })} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink" />
-          </div>
-          <div>
-            <label htmlFor="vt-veh-drv-name" className="text-[11px] font-bold text-vt-muted">Driver Name</label>
-            <input id="vt-veh-drv-name" name="driverName" value={form.driverName} onChange={(e) => setForm({ ...form, driverName: e.target.value })} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink" />
-          </div>
-          <div>
-            <label htmlFor="vt-veh-drv-phone" className="text-[11px] font-bold text-vt-muted">Driver Phone</label>
-            <input id="vt-veh-drv-phone" name="driverPhone" value={form.driverPhone} onChange={(e) => setForm({ ...form, driverPhone: e.target.value })} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-sm text-vt-ink" />
-          </div>
-        </div>
-
-        <label className="mt-3 flex items-center gap-2 rounded-xl bg-vt-orangeSoft px-3 py-2 text-xs font-bold text-[#9a4600] dark:text-[#ffb066]">
-          <input type="checkbox" checked={form.isAis140} onChange={(e) => setForm({ ...form, isAis140: e.target.checked })} className="accent-[#f2790d]" />
-          Enable AIS-140 / NavIC Dual-IP Government Stream + Fitment Certificate
-        </label>
-
-        {error && <p className="mt-2 text-xs font-bold text-red-600">{error}</p>}
-
-        <div className="mt-4 flex gap-2">
-          <button type="button" onClick={onClose} className="flex-1 rounded-full border border-vt-line py-2.5 text-xs font-bold text-vt-ink">Cancel</button>
-          <button type="submit" disabled={saving} className="flex-1 rounded-full bg-vt-green py-2.5 text-xs font-bold text-white hover:bg-vt-green2">
-            {saving ? 'Registering...' : 'Register Vehicle'}
-          </button>
-        </div>
-        </>
         )}
-      </form>
+      </div>
     </div>
   );
 }
@@ -480,15 +425,23 @@ export function EditVehicleModal({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
     setError('');
+    if (driverPhone.trim() && !isValidIndianPhone(driverPhone)) {
+      setError('Driver phone must be a valid 10-digit Indian mobile number (starting with 6–9).');
+      return;
+    }
+    if (!isValidSimNumber(simNumber)) {
+      setError('SIM number must be 10–22 digits only.');
+      return;
+    }
+    setSaving(true);
     try {
       await onSave(vehicle.id, {
         alias,
         groupName,
         driverName,
-        driverPhone,
-        simNumber,
+        driverPhone: driverPhone.trim() ? extractPhoneDigits10(driverPhone) : '',
+        simNumber: simNumber.trim(),
         simProvider,
         planTerm,
         status,
@@ -546,14 +499,14 @@ export function EditVehicleModal({
             <input id="vt-edit-drv" value={driverName} onChange={(e) => setDriverName(e.target.value)} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-xs text-vt-ink" />
           </div>
           <div>
-            <label htmlFor="vt-edit-drv-ph" className="text-[11px] font-bold text-vt-muted">Driver Phone</label>
-            <input id="vt-edit-drv-ph" value={driverPhone} onChange={(e) => setDriverPhone(e.target.value)} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-xs text-vt-ink" />
+            <label htmlFor="vt-edit-drv-ph" className="text-[11px] font-bold text-vt-muted">Driver Phone (10 digits)</label>
+            <input id="vt-edit-drv-ph" type="tel" inputMode="numeric" maxLength={10} placeholder="10-digit mobile" value={sanitizePhoneInput(driverPhone)} onChange={(e) => setDriverPhone(sanitizePhoneInput(e.target.value))} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-xs text-vt-ink" />
           </div>
         </div>
         <div className="grid grid-cols-2 gap-2">
           <div>
-            <label htmlFor="vt-edit-sim" className="text-[11px] font-bold text-vt-muted">SIM Number</label>
-            <input id="vt-edit-sim" minLength={10} value={simNumber} onChange={(e) => setSimNumber(e.target.value)} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-xs text-vt-ink" />
+            <label htmlFor="vt-edit-sim" className="text-[11px] font-bold text-vt-muted">SIM Number (10–22 digits)</label>
+            <input id="vt-edit-sim" inputMode="numeric" minLength={10} maxLength={22} value={simNumber} onChange={(e) => setSimNumber(sanitizeDigitsInput(e.target.value, 22))} className="vt-pill-input mt-1 w-full px-3.5 py-2 text-xs text-vt-ink" />
           </div>
           <div>
             <label htmlFor="vt-edit-sim-prov" className="text-[11px] font-bold text-vt-muted">SIM Provider</label>

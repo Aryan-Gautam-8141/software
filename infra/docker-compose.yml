@@ -119,6 +119,10 @@ services:
       VAHAN_API_KEY: ${VAHAN_API_KEY:-}
       SARATHI_API_URL: ${SARATHI_API_URL:-}
       SARATHI_API_KEY: ${SARATHI_API_KEY:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-alerts@vandetrack.com}
+      FCM_PROJECT_ID: ${FCM_PROJECT_ID:-}
+      FCM_ACCESS_TOKEN: ${FCM_ACCESS_TOKEN:-}
     expose:
       - "4000"
 
@@ -159,9 +163,36 @@ services:
       - caddy_data:/data
       - caddy_config:/config
 
+  # Optional self-hosted routing & geocoding profile (enable on VPS with >=4GB RAM via: docker compose --profile geo up -d)
+  osrm:
+    image: osrm/osrm-backend:latest
+    container_name: vandetrack-osrm
+    profiles: ["geo"]
+    restart: unless-stopped
+    command: osrm-routed --algorithm mld /data/india-latest.osrm
+    expose:
+      - "5000"
+    volumes:
+      - osrm_data:/data
+
+  nominatim:
+    image: mediagis/nominatim:4.4
+    container_name: vandetrack-nominatim
+    profiles: ["geo"]
+    restart: unless-stopped
+    environment:
+      PBF_URL: ${NOMINATIM_PBF_URL:-https://download.geofabrik.de/asia/india-latest.osm.pbf}
+      REPLICATION_URL: https://download.geofabrik.de/asia/india-updates/
+    expose:
+      - "8080"
+    volumes:
+      - nominatim_data:/var/lib/postgresql/14/main
+
 volumes:
   pgdata:
   redisdata:
   traccar_logs:
   caddy_data:
   caddy_config:
+  osrm_data:
+  nominatim_data:

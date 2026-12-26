@@ -216,9 +216,12 @@ export function generateReportData(
         rows: filteredVehicles
           .filter((v) => typeof v.telemetry.socPct === 'number' || v.category === 'EV')
           .map((v) => [
-            v.regNumber, `${v.telemetry.socPct ?? v.telemetry.batteryPct}%`,
-            `${v.telemetry.tempC ?? 30}°C`, `${v.telemetry.externalVoltage}V`,
-            v.telemetry.charging ? 'YES' : 'NO', v.todayKm.toFixed(1),
+            v.regNumber,
+            `${v.telemetry.socPct ?? v.telemetry.batteryPct}%`,
+            v.telemetry.tempC != null ? `${v.telemetry.tempC}°C` : 'N/A',
+            `${v.telemetry.externalVoltage.toFixed(1)}V`,
+            v.telemetry.charging ? 'YES' : 'NO',
+            v.todayKm.toFixed(1),
           ]),
       };
 
@@ -227,10 +230,23 @@ export function generateReportData(
         columns: ['Driver', 'Phone', 'License Expiry', 'Harsh Brake', 'Rapid Accel', 'Overspeed', 'R.A.G. Score', 'Grade'],
         rows: state.drivers
           .filter((d) => (singleVehicle ? d.assignedVehicleId === vehicleId : true))
-          .map((d) => [
-            d.name, d.phone, d.licenseExpiry, d.harshBraking, d.rapidAccel,
-            d.overspeedCount, d.ragScore, d.safetyGrade === 'G' ? 'Green' : d.safetyGrade === 'A' ? 'Amber' : 'Red',
-          ]),
+          .map((d) => {
+            const score = Math.max(
+              0,
+              Math.min(100, 100 - d.harshBraking * 3 - d.rapidAccel * 2 - d.overspeedCount * 2)
+            );
+            const grade = score >= 80 ? 'Green' : score >= 60 ? 'Amber' : 'Red';
+            return [
+              d.name,
+              d.phone,
+              d.licenseExpiry,
+              d.harshBraking,
+              d.rapidAccel,
+              d.overspeedCount,
+              score,
+              grade,
+            ];
+          }),
       };
 
     case 'geofence_inout':
@@ -341,6 +357,11 @@ export function generateReportData(
           .filter((d) => (singleVehicle ? d.assignedVehicleId === vehicleId : true))
           .map((d) => {
             const v = state.vehicles.find((x) => x.id === d.assignedVehicleId);
+            const score = Math.max(
+              0,
+              Math.min(100, 100 - d.harshBraking * 3 - d.rapidAccel * 2 - d.overspeedCount * 2)
+            );
+            const grade = score >= 80 ? 'Green' : score >= 60 ? 'Amber' : 'Red';
             return [
               d.name,
               d.phone,
@@ -348,7 +369,7 @@ export function generateReportData(
               v?.status || '—',
               v ? v.todayKm.toFixed(1) : '—',
               d.licenseExpiry,
-              d.safetyGrade === 'G' ? 'Green' : d.safetyGrade === 'A' ? 'Amber' : 'Red',
+              grade,
             ];
           }),
       };

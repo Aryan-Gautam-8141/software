@@ -123,10 +123,13 @@ export function ingestTelemetry(io: SocketServer, input: TelemetryInput): Ingest
     ? new Date(input.recordedAt).toISOString()
     : nowIso;
   const recordedMs = new Date(recordedIso).getTime();
-  const prevFixMs = new Date(v.lastFixAt || v.telemetry.recordedAt).getTime() || 0;
+  const prevPt = { lat: v.telemetry.lat, lng: v.telemetry.lng };
+  const hasPrevFix = Boolean(v.lastFixAt) && !(Math.abs(prevPt.lat) < 0.0001 && Math.abs(prevPt.lng) < 0.0001);
+  const prevFixMs = hasPrevFix ? new Date(v.lastFixAt || v.telemetry.recordedAt).getTime() || 0 : 0;
 
-  // Determine whether this is a buffered/history packet ('H' flag or older timestamp)
-  const isHistory = Boolean(input.isHistory || (prevFixMs > 0 && recordedMs + 5000 < prevFixMs && input.source !== 'SIMULATOR'));
+  // Determine whether this is a buffered/history packet ('H' flag or older timestamp than last real fix)
+  // IMPORTANT: Never classify the FIRST real GPS fix of a newly registered vehicle as history!
+  const isHistory = Boolean(input.isHistory || (hasPrevFix && prevFixMs > 0 && recordedMs + 5000 < prevFixMs && input.source !== 'SIMULATOR'));
 
   const rel = buildGeofenceRelativeLabel({ lat: input.lat, lng: input.lng }, state.geofences, state.pois);
   const clampedSpeed = typeof input.speedKmph === 'number' && Number.isFinite(input.speedKmph)
@@ -134,10 +137,9 @@ export function ingestTelemetry(io: SocketServer, input: TelemetryInput): Ingest
     : v.telemetry.speedKmph;
 
   // Check for impossible GPS teleport jumps (> 250 km/h implied speed) on live packets
-  const prevPt = { lat: v.telemetry.lat, lng: v.telemetry.lng };
-  const movedM = haversineMeters(prevPt, { lat: input.lat, lng: input.lng });
-  const dtSec = prevFixMs > 0 && recordedMs > prevFixMs ? (recordedMs - prevFixMs) / 1000 : 0;
-  if (!isHistory && input.source !== 'TEST' && input.source !== 'SIMULATOR' && dtSec > 0 && dtSec < 3600) {
+  const movedM = hasPrevFix ? haversineMeters(prevPt, { lat: input.lat, lng: input.lng }) : 0;
+  const dtSec = hasPrevFix && prevFixMs > 0 && recordedMs > prevFixMs ? (recordedMs - prevFixMs) / 1000 : 0;
+  if (!isHistory && hasPrevFix && input.source !== 'TEST' && input.source !== 'SIMULATOR' && dtSec > 0 && dtSec < 3600) {
     const impliedKmph = (movedM / 1000) / (dtSec / 3600);
     if (movedM > 2000 && impliedKmph > MAX_TELEPORT_SPEED_KMPH) {
       return { accepted: false, reason: `teleport_jump_${Math.round(impliedKmph)}_kmph` };
@@ -146,7 +148,7 @@ export function ingestTelemetry(io: SocketServer, input: TelemetryInput): Ingest
 
   const nextHeading = typeof input.heading === 'number' && Number.isFinite(input.heading)
     ? Math.round(input.heading) % 360
-    : movedM > 5 ? Math.round(bearingDegrees(prevPt, { lat: input.lat, lng: input.lng })) : v.telemetry.heading;
+    : hasPrevFix && movedM > 5 ? Math.round(bearingDegrees(prevPt, { lat: input.lat, lng: input.lng })) : v.telemetry.heading;
 
   const point: TelemetryPoint = {
     lat: Number(input.lat.toFixed(6)),
@@ -252,7 +254,17 @@ export function ingestTelemetry(io: SocketServer, input: TelemetryInput): Ingest
     emitToTenant(io, alt.tenantId, 'alert:new', alt);
     if (input.source !== 'SIMULATOR' && input.source !== 'TEST') {
       void persistAlertPg(alt);
-      void dispatchAlertChannels(alt.channels, v.driverPhone || ownerTenant?.phone || '', alt.title, alt.subtitle);
+      void dispatchAlertChannels(
+        alt.channels,
+        v.driverPhone || ownerTenant?.phone || '',
+        alt.title,
+        alt.subtitle,
+        {
+          email: state.alertPreferences.digestEmail || ownerTenant?.email,
+          tenantId: alt.tenantId,
+          critical: alt.severity === 'CRITICAL',
+        }
+      );
       void fanOutOutboundWebhooks(state.outboundWebhooks, 'alert', alt);
     }
   }

@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import type { Server as SocketServer } from 'socket.io';
 import { state } from '../store/db.js';
 import { scheduleSaveState } from '../store/repository.js';
 import type { AlertItem, VehicleDocument } from '../types.js';
-import { dispatchAlertChannels } from './notifications.js';
+import { dispatchAlertChannels, dispatchEmail } from './notifications.js';
+import { generateReportData, toCsv } from './reports.js';
 import { emitToTenant } from './socketRooms.js';
 
 export const OFFLINE_THRESHOLD_MS = Number(process.env.OFFLINE_THRESHOLD_MIN || 30) * 60 * 1000;
@@ -11,10 +13,11 @@ const CHECK_INTERVAL_MS = 60_000;
 let watchdogTimer: NodeJS.Timeout | null = null;
 const offlineAlertedMap = new Map<string, number>();
 const docAlertedMap = new Map<string, number>();
+const subAlertedMap = new Map<string, number>();
 
-/** Compute RC/Insurance/PUC/Permit/DL status automatically from expiryDate */
+/** Compute RC/Insurance/PUC/Permit/DL status automatically from expiryDate (IST end-of-day) */
 export function computeDocumentStatus(expiryDate: string): VehicleDocument['status'] {
-  const expMs = new Date(`${expiryDate}T23:59:59.999Z`).getTime();
+  const expMs = new Date(`${expiryDate}T23:59:59.999+05:30`).getTime();
   if (Number.isNaN(expMs)) return 'VALID';
   const daysLeft = (expMs - Date.now()) / 86400_000;
   if (daysLeft < 0) return 'EXPIRED';
@@ -22,12 +25,20 @@ export function computeDocumentStatus(expiryDate: string): VehicleDocument['stat
   return 'VALID';
 }
 
-/** Determine whether a HH:MM clock string falls inside an overnight or daytime schedule */
+/** Determine whether a HH:MM clock string falls inside an overnight or daytime schedule (strict IST) */
 export function isWithinScheduleWindow(start: string, end: string, now = new Date()): boolean {
   const [sh, sm] = start.split(':').map(Number);
   const [eh, em] = end.split(':').map(Number);
   if (![sh, sm, eh, em].every(Number.isFinite)) return false;
-  const curMin = now.getHours() * 60 + now.getMinutes();
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const curH = Number(parts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
+  const curM = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  const curMin = curH * 60 + curM;
   const sMin = sh * 60 + sm;
   const eMin = eh * 60 + em;
   if (sMin > eMin) return curMin >= sMin || curMin < eMin;
@@ -45,6 +56,7 @@ export function runWatchdogPass(io: SocketServer, nowMs = Date.now()): {
   let docAlerts = 0;
   let safeParkingArmed = 0;
   let scheduledReportsTriggered = 0;
+  let expiredSubscriptions = 0;
   const nowDate = new Date(nowMs);
   const nowIso = nowDate.toISOString();
 
@@ -64,7 +76,7 @@ export function runWatchdogPass(io: SocketServer, nowMs = Date.now()): {
       if (nowMs - lastAlert > 6 * 3600_000) {
         offlineAlertedMap.set(v.id, nowMs);
         const alt: AlertItem = {
-          id: `alt-off-${nowMs}-${Math.floor(Math.random() * 10000)}`,
+          id: `alt-off-${crypto.randomUUID().slice(0, 12)}`,
           tenantId: v.tenantId,
           vehicleId: v.id,
           regNumber: v.regNumber,
@@ -98,6 +110,42 @@ export function runWatchdogPass(io: SocketServer, nowMs = Date.now()): {
         emitToTenant(io, v.tenantId, 'vehicle:updated', v);
       }
     }
+
+    // 2b. Automated Subscription Expiry Lifecycle (IST end-of-day check)
+    if (v.planExpiry) {
+      const expMs = new Date(`${v.planExpiry}T23:59:59.999+05:30`).getTime();
+      if (Number.isFinite(expMs) && nowMs > expMs) {
+        const lastSubAlt = subAlertedMap.get(v.id) || 0;
+        if (nowMs - lastSubAlt > 24 * 3600_000) {
+          subAlertedMap.set(v.id, nowMs);
+          v.status = 'EXPIRED';
+          v.statusSince = nowIso;
+          expiredSubscriptions += 1;
+          const alt: AlertItem = {
+            id: `alt-sub-${crypto.randomUUID().slice(0, 12)}`,
+            tenantId: v.tenantId,
+            vehicleId: v.id,
+            regNumber: v.regNumber,
+            type: 'Subscription Expired',
+            category: 'STANDARD',
+            severity: 'WARN',
+            title: `Plan Expired: ${v.regNumber}`,
+            subtitle: `Tracking subscription expired on ${v.planExpiry}. Renew to restore full live access.`,
+            badge: 'EX',
+            badgeColor: '#dc2626',
+            lat: v.telemetry.lat,
+            lng: v.telemetry.lng,
+            channels: ['PUSH', 'EMAIL'],
+            ackStatus: 'NEW',
+            createdAt: nowIso,
+          };
+          state.alerts.unshift(alt);
+          if (state.alerts.length > 200) state.alerts.pop();
+          emitToTenant(io, alt.tenantId, 'alert:new', alt);
+          emitToTenant(io, v.tenantId, 'vehicle:updated', v);
+        }
+      }
+    }
   }
 
   // 3. Document Expiry & Renewal Reminders
@@ -110,7 +158,7 @@ export function runWatchdogPass(io: SocketServer, nowMs = Date.now()): {
         docAlertedMap.set(doc.id, nowMs);
         const v = state.vehicles.find((item) => item.id === doc.vehicleId);
         const alt: AlertItem = {
-          id: `alt-doc-${nowMs}-${Math.floor(Math.random() * 10000)}`,
+          id: `alt-doc-${crypto.randomUUID().slice(0, 12)}`,
           tenantId: v?.tenantId || 't-root',
           vehicleId: doc.vehicleId,
           regNumber: doc.regNumber,
@@ -166,9 +214,21 @@ export function runWatchdogPass(io: SocketServer, nowMs = Date.now()): {
     if (sr.channels?.whatsapp && sr.recipients) {
       void dispatchAlertChannels(['WHATSAPP'], sr.recipients, sr.title, summary);
     }
+    if (sr.channels?.email && sr.recipients) {
+      try {
+        const rep = generateReportData(state, sr.reportKey, 'ALL');
+        const csvContent = toCsv(rep.columns, rep.rows);
+        void dispatchEmail(sr.recipients, `[VandeTrack] ${sr.title} (${istDate})`, summary, {
+          filename: `vandetrack-${sr.reportKey}-${istDate}.csv`,
+          content: csvContent,
+        });
+      } catch {
+        void dispatchEmail(sr.recipients, `[VandeTrack] ${sr.title} (${istDate})`, summary);
+      }
+    }
     const alt: AlertItem = {
-      id: `alt-sr-${nowMs}-${Math.floor(Math.random() * 10000)}`,
-      tenantId: state.tenants[0]?.id || 't-root',
+      id: `alt-sr-${crypto.randomUUID().slice(0, 12)}`,
+      tenantId: sr.tenantId || state.tenants[0]?.id || 't-root',
       vehicleId: state.vehicles[0]?.id || 'fleet',
       regNumber: 'FLEET DIGEST',
       type: 'Scheduled Report',
@@ -189,7 +249,22 @@ export function runWatchdogPass(io: SocketServer, nowMs = Date.now()): {
     emitToTenant(io, alt.tenantId, 'alert:new', alt);
   }
 
-  if (markedOffline > 0 || docAlerts > 0 || safeParkingArmed > 0 || scheduledReportsTriggered > 0) {
+  // 5. Prune expired public share links to prevent unbounded memory/disk growth
+  const beforeLinks = state.shareLinks.length;
+  state.shareLinks = state.shareLinks.filter((l) => {
+    const exp = new Date(l.expiresAt).getTime();
+    return Number.isFinite(exp) && exp > nowMs;
+  });
+  const prunedLinks = beforeLinks - state.shareLinks.length;
+
+  if (
+    markedOffline > 0 ||
+    docAlerts > 0 ||
+    safeParkingArmed > 0 ||
+    scheduledReportsTriggered > 0 ||
+    expiredSubscriptions > 0 ||
+    prunedLinks > 0
+  ) {
     scheduleSaveState(state);
   }
   return { markedOffline, docAlerts, safeParkingArmed, scheduledReportsTriggered };

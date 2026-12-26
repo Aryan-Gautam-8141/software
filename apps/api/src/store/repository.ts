@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
 import type { AppState } from './db.js';
+import { saveAppStateToPg } from './pgRepository.js';
 
 const STORE_FILENAME = 'vandetrack-store.json';
 let saveTimer: NodeJS.Timeout | null = null;
@@ -71,21 +72,32 @@ export function saveStateToDiskSync(source: AppState): void {
   }
 }
 
-/** Debounced persistence save (coalesces rapid telemetry bursts into 1 atomic write/sec) */
+/** Debounced persistence save (writes to Postgres snapshot when DATABASE_URL is set, else atomic disk JSON) */
 export function scheduleSaveState(source: AppState, delayMs = 800): void {
-  if (config.databaseUrl) return; // When Postgres is configured, skip local JSON spam
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    saveStateToDiskSync(source);
+    if (config.databaseUrl) {
+      void saveAppStateToPg(source).then((ok) => {
+        if (ok) lastSavedAt = new Date().toISOString();
+      });
+    } else {
+      saveStateToDiskSync(source);
+    }
   }, delayMs);
 }
 
-/** Cancel pending timer and flush state immediately (used on SIGINT/SIGTERM & tests) */
+/** Cancel pending timer and flush state immediately (used on SIGINT/SIGTERM, financial writes & tests) */
 export function flushStateSave(source: AppState): void {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
-  saveStateToDiskSync(source);
+  if (config.databaseUrl) {
+    void saveAppStateToPg(source).then((ok) => {
+      if (ok) lastSavedAt = new Date().toISOString();
+    });
+  } else {
+    saveStateToDiskSync(source);
+  }
 }

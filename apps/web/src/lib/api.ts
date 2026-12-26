@@ -122,12 +122,17 @@ export async function apiFetch<T>(path: string, init?: RequestInit, timeoutMs = 
 }
 
 export function connectSocket(): Socket {
-  const token = getAuthToken();
   return io(getApiUrl(), {
-    auth: token ? { token } : undefined,
+    auth: (cb) => {
+      const token = getAuthToken();
+      cb(token ? { token } : {});
+    },
     transports: ['websocket', 'polling'],
-    reconnectionAttempts: 5,
-    reconnectionDelay: 2000,
-    timeout: 5000,
+    reconnection: true,
+    reconnectionAttempts: Infinity,
+    reconnectionDelay: 1500,
+    reconnectionDelayMax: 15000,
+    randomizationFactor: 0.3,
+    timeout: 8000,
   });
 }

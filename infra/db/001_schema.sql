@@ -456,3 +456,10 @@ DROP POLICY IF EXISTS invoices_tenant_policy ON invoices;
 CREATE POLICY invoices_tenant_policy ON invoices
   USING (is_tenant_accessible(tenant_id))
   WITH CHECK (is_tenant_accessible(tenant_id));
+
+-- Durable application CRUD snapshot table (guarantees zero state loss on VPS restarts)
+CREATE TABLE IF NOT EXISTS vt_app_state (
+  id TEXT PRIMARY KEY,
+  payload JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

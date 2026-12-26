@@ -81,6 +81,7 @@ export interface Vehicle {
   planExpiry: string;
   telemetry: TelemetryPoint;
   playbackHistory: TelemetryPoint[];
+  attributes?: Record<string, string>;
 }
 
 export interface Tenant {
@@ -278,6 +279,9 @@ export interface FitmentCertificate {
   issuedAt: string;
   validUntil: string;
   copies: string[];
+  panNumber?: string;
+  aadhaarLast4?: string;
+  fitmentImages?: string[];
 }
 
 export interface SupportTicket {

@@ -58,6 +58,16 @@ export interface Tenant {
   };
   vehicleCount: number;
   status: 'ACTIVE' | 'SUSPENDED';
+  username?: string;
+  timezone?: string;
+  inactiveTimeHours?: number;
+  address?: string;
+  subscriptionStartDate?: string;
+  subscriptionDueDate?: string;
+  subscriptionExtendDate?: string;
+  subscriptionExpiryCount?: number;
+  overwriteSubscriptionForAll?: boolean;
+  inactiveAfterExpiry?: boolean;
   createdAt: string;
 }
 
@@ -298,6 +308,9 @@ export interface FitmentCertificate {
   issuedAt: string;
   validUntil: string;
   copies: ['DEALER', 'CUSTOMER', 'DEPARTMENT'];
+  panNumber?: string;
+  aadhaarLast4?: string;
+  fitmentImages?: string[];
 }
 
 export interface VehicleDocument {
@@ -407,6 +420,7 @@ export interface CommandLog {
 
 export interface ScheduledReport {
   id: string;
+  tenantId?: string;
   reportKey: string;
   title: string;
   frequency: 'DAILY' | 'WEEKLY' | 'MONTHLY';

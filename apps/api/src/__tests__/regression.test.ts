@@ -390,13 +390,54 @@ test('API security, validation, share expiry, webhook secret, diagnostics, and d
     assert.equal(bulkJson.errorCount, 1);
 
     // 11. Drivers, Documents (auto-status), Tolls & Expenses CRUD + Expense Report
+    // 11a. Strict Indian validation rejects >10-digit phone, garbage DL, invalid SIM & invalid recipient
+    const badPhone = await fetch(`${base}/drivers`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Bad Phone', phone: '11111111111111', licenseNumber: 'RJ14-2021-0099124', licenseExpiry: '2029-01-01' }),
+    });
+    assert.equal(badPhone.status, 400);
+    const badDl = await fetch(`${base}/drivers`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Bad DL', phone: '9876543210', licenseNumber: 'GSZXGCHGJGJHBKHMVCJFH', licenseExpiry: '2029-01-01' }),
+    });
+    assert.equal(badDl.status, 400);
+    const badSim = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ regNumber: 'RJ14 VT 9988', imei: '860000000099988', simNumber: '98AB543210' }),
+    });
+    assert.equal(badSim.status, 400);
+    const badSched = await fetch(`${base}/scheduled-reports`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        reportKey: 'daywise_distance',
+        title: 'Bad Recip',
+        frequency: 'DAILY',
+        sendTime: '08:00',
+        format: 'PDF',
+        channels: { email: true, whatsapp: false },
+        recipients: 'not-an-email-or-phone',
+      }),
+    });
+    assert.equal(badSched.status, 400);
+
     const drvRes = await fetch(`${base}/drivers`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ name: 'Test Driver', phone: '+919999900001', licenseNumber: 'RJ14-TEST-01', licenseExpiry: '2029-01-01' }),
+      body: JSON.stringify({ name: 'Test Driver', phone: '+919999900001', licenseNumber: 'RJ14-2021-0099123', licenseExpiry: '2029-01-01' }),
     });
     assert.equal(drvRes.status, 201);
-    const drv = (await drvRes.json()) as { id: string };
+    const drv = (await drvRes.json()) as { id: string; phone: string };
+    assert.equal(drv.phone, '+91-99999-00001');
+    const dupPhone = await fetch(`${base}/drivers`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Dup Phone', phone: '9999900001', licenseNumber: 'RJ14-2022-0099125', licenseExpiry: '2029-01-01' }),
+    });
+    assert.equal(dupPhone.status, 409);
     assert.equal((await fetch(`${base}/drivers/${drv.id}`, { method: 'DELETE', headers: authHeaders })).status, 200);
 
     const expSoonDate = new Date(Date.now() + 5 * 86400_000).toISOString().slice(0, 10);
@@ -670,6 +711,19 @@ test('Phase 3: Postgres SQL builder, Razorpay HMAC, VAHAN/SARATHI, analytics, we
   assert.equal(wd2.scheduledReportsTriggered, 0);
   state.scheduledReports = state.scheduledReports.filter((s) => s.id !== srId);
 
+  // 8b. IST schedule window works accurately regardless of VPS UTC timezone
+  const { isWithinScheduleWindow } = await import('../services/scheduler.js');
+  // 17:00 UTC = 22:30 IST (inside 22:00-06:00 IST overnight window)
+  assert.equal(isWithinScheduleWindow('22:00', '06:00', new Date('2026-12-25T17:00:00.000Z')), true);
+  // 04:30 UTC = 10:00 IST (outside 22:00-06:00 IST window)
+  assert.equal(isWithinScheduleWindow('22:00', '06:00', new Date('2026-12-25T04:30:00.000Z')), false);
+
+  // 8c. Rapid test packets never collide on packet ID
+  const { injectTestPacket } = await import('../services/tcpListener.js');
+  const pkt1 = injectTestPacket(mockIo, 'AIS140', state.vehicles[0].imei, 26.9124, 75.7873, 40);
+  const pkt2 = injectTestPacket(mockIo, 'AIS140', state.vehicles[0].imei, 26.9125, 75.7874, 42);
+  assert.notEqual(pkt1.id, pkt2.id);
+
   // 9. Recursive multi-tenant isolation helper (prevents cross-tenant data access!)
   const { getAccessibleTenantIds, canAccessTenant } = await import('../middleware/auth.js');
   const mockTenants = [
@@ -729,7 +783,29 @@ test('Phase 3: Postgres SQL builder, Razorpay HMAC, VAHAN/SARATHI, analytics, we
   assert.equal(vMath.fuelConsumedL, 0.2);
   assert.equal(vMath.fuelTheftL, 5);
   assert.equal(vMath.fuelFillL, 20);
-  assert.ok(vMath.mileageKmpl > 4.5 && vMath.mileageKmpl < 5.5);
+  // Below MIN_MILEAGE_FUEL_L (0.5L) threshold, mileageKmpl stays 0 to prevent wild sensor-glitch ratios
+  assert.equal(vMath.mileageKmpl, 0);
+  // First-fix / sensor reconnect from 0L -> 150L must NOT fabricate a fake Fuel Fill!
+  const pZeroFuel = { ...p0, fuelLiters: 0 };
+  const pBootFuel = { ...p0, fuelLiters: 150, recordedAt: '2026-12-25T05:00:10.000Z' };
+  const vBoot = structuredClone(state.vehicles[0]);
+  resetDailyCounters(vBoot, '2026-12-25');
+  applyTelemetryKpis(vBoot, pZeroFuel, pBootFuel, 10, 80);
+  assert.equal(vBoot.fuelFillL, 0);
+  // Pure analytics excludes EV vehicles from fuel totals and computes exact cost/km
+  const p3Check = buildPhase3Analytics({
+    ...state,
+    vehicles: [
+      { ...vMath, category: 'TRUCK', todayKm: 100, fuelConsumedL: 20, fuelFillL: 25, fuelTheftL: 0 },
+      { ...vMath, category: 'EV', todayKm: 100, fuelConsumedL: 99, fuelFillL: 99, fuelTheftL: 99 },
+    ],
+    expenses: [{ id: 'e1', tenantId: 't-root', vehicleId: vMath.id, regNumber: vMath.regNumber, category: 'FUEL', amountInr: 1000, spentAt: '2026-12-25', createdAt: '2026-12-25T00:00:00Z' }],
+    tolls: [{ id: 't1', vehicleReg: vMath.regNumber, tollPlaza: 'P1', highway: 'NH-48', amountInr: 200, passedAt: '2026-12-25T00:00:00Z', fastagRef: '' }],
+  });
+  assert.equal(p3Check.fuel.consumedL, 20);
+  assert.equal(p3Check.fuel.fillL, 25);
+  assert.equal(p3Check.cost.operatingCostInr, 1200);
+  assert.equal(p3Check.cost.costPerKmInr, 6);
   // IST rollover next day resets today* counters while keeping odometerKm
   const odoBefore = vMath.odometerKm;
   const pNextDay = { ...p4, recordedAt: '2026-12-26T00:05:00.000Z' };

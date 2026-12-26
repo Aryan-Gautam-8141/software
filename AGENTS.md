@@ -11,6 +11,7 @@ Read this file and `HANDOFF.md` at the start of any new session on any device or
    - Keep external integrations honest (`SENT` / `LIVE` vs `DRY_RUN` / `NOT_CONFIGURED`) and configurable via `.env` (never hardcode vendor demo servers or secrets for production).
    - Keep `ENABLE_SIMULATOR=false` as the default so production runs on real `AIS-140` / `GT06` hardware only.
    - Proactively flag any public/rate-limited dependency, HTTP/debug-signing limitation, RAM/local-file limitation, or missing hardware/VPS requirement before rollout.
+   - **Honest Gaps Auto-Tracking (Permanent Rule):** Maintain `HONEST-GAPS.md` at the repo root (`e:\SOFTWARE\HONEST-GAPS.md`). Whenever any new honest remaining gap, security limitation, unverified step, mock/dry-run integration, test-data artifact, or deployment blocker is discovered in any future task or audit, **automatically append it to `HONEST-GAPS.md`** under **Open Gaps** (with date, severity, area/files, and required fix). When a gap is fixed and verified, move it to **Resolved Gaps** with verification proof.
 4. **Brand Identity:** **VandeTrack** (`vandetrack.com`, DDR Technologies Solutions):
    - Primary Emerald Green: `#0e7a3d` (`--vt-green`), dark `#0a5c2e`, soft `#e8f5ee`
    - Saffron Orange Accent: `#f2790d` (`--vt-orange`), dark `#d9660a`, soft `#fff1e3`
@@ -20,8 +21,8 @@ Read this file and `HANDOFF.md` at the start of any new session on any device or
 
 ## Architecture Overview (AIS-140 + GT06 Only — Zero Teltonika/TK103)
 - `apps/web` — Next.js 15 + React 19 + Tailwind CSS + Leaflet (in-place markers, real grid clustering, click-to-draw geofences, public `?share=<token>` live map) + Recharts + Socket.IO + **Capacitor 7 Android APK** (`@capacitor/app`, `@capacitor/filesystem`, `@capacitor/share`, JDK 17 toolchain overrides).
-- `apps/api` — Node.js + TypeScript + Express + Socket.IO + Framed TCP GPS Listeners (`AIS140 :5170`, `GT06 :5023`) + Unified `ingestTelemetry()` pipeline + State-transition alert engine + Offline/Document/Safe-Parking watchdog scheduler + Pluggable MSG91/WhatsApp/Telegram notification dispatcher + JWT Auth & hashed Safety PIN + Zod schemas + Atomic JSON disk persistence (`apps/api/data/vandetrack-store.json` when `DATABASE_URL` is unset; Postgres/TimescaleDB/PostGIS with recursive RLS when set).
-- `infra/` — Hardened Cloud VPS Docker Compose (`TimescaleDB + PostGIS`, `Redis`, `Traccar v6` with `its.port=5170` & `forward.type=json`, `API`, `Web` with build-args, `Caddy 2` auto HTTPS/WSS), `infra/db/001_schema.sql`, `infra/db/002_seed.sql`, `infra/Caddyfile`, and `scripts/vps-setup.sh`.
+- `apps/api` — Node.js + TypeScript + Express + Socket.IO (tenant-isolated rooms) + Framed TCP GPS Listeners (`AIS140 :5170`, `GT06 :5023`) + Unified `ingestTelemetry()` pipeline + State-transition alert engine + Offline/Document/Safe-Parking/Subscription watchdog scheduler (strict IST) + Pluggable MSG91/WhatsApp/Telegram/Email/FCM notification adapters + JWT Auth & hashed Safety PIN + Strict Indian Zod schemas + Atomic JSON disk persistence (`apps/api/data/vandetrack-store.json`) with PostgreSQL/TimescaleDB/PostGIS position, alert & snapshot persistence (`pgRepository.ts`) when `DATABASE_URL` is set.
+- `infra/` — Hardened Cloud VPS Docker Compose (`TimescaleDB + PostGIS`, `Redis`, `Traccar v6` with `its.port=5170` & `forward.type=json`, `API`, `Web` with build-args, `Caddy 2` auto HTTPS/WSS, optional `geo` profile for self-hosted OSRM/Nominatim), `infra/db/001_schema.sql`, `infra/db/002_seed.sql`, `infra/Caddyfile`, and `scripts/vps-setup.sh`.
 - **Simulator default:** `ENABLE_SIMULATOR=false` (real GPS hardware only unless explicitly enabled).
 
 ## Current Status
