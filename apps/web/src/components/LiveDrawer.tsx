@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -9,6 +9,7 @@ import {
   Clock,
   Crosshair,
   Droplets,
+  ExternalLink,
   Flame,
   Fuel,
   Gauge,
@@ -44,23 +45,34 @@ interface LiveDrawerProps {
   onLocateVehicle?: (v: Vehicle) => void;
 }
 
+function formatIstDateKey(dt: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(dt);
+}
+
 function getRollingDatePills(): { label: string; iso: string }[] {
   const out: { label: string; iso: string }[] = [];
+  const nowMs = Date.now();
   for (let i = 0; i < 5; i++) {
-    const dt = new Date(Date.now() - i * 86400 * 1000);
-    const iso = dt.toISOString().slice(0, 10);
+    const dt = new Date(nowMs - i * 86400 * 1000);
+    const iso = formatIstDateKey(dt);
     const label =
       i === 0
         ? 'Today'
         : i === 1
-        ? 'Yesterday'
-        : dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+          ? 'Yesterday'
+          : dt.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' });
     out.push({ label, iso });
   }
   return out;
 }
 
 export interface PeriodStats {
+  vehicleId?: string;
   date: string;
   source: 'LIVE_COUNTERS' | 'HISTORY_DERIVED';
   todayKm: number;
@@ -92,11 +104,31 @@ export default function LiveDrawer({
   onLocateVehicle,
   onSelectDate,
 }: LiveDrawerProps & { periodStats?: PeriodStats | null; onSelectDate?: (isoDate: string) => void }) {
-  const datePills = getRollingDatePills();
+  const datePills = useMemo(() => getRollingDatePills(), []);
   const [activeDate, setActiveDate] = useState(datePills[0].iso);
+
+  // Reset selected historical date whenever switching to a different vehicle (prevents cross-vehicle stat mixing!)
+  useEffect(() => {
+    setActiveDate(datePills[0].iso);
+  }, [vehicle.id, datePills]);
+
   const tel = vehicle.telemetry;
   const isTodaySelected = activeDate === datePills[0].iso;
-  const s = !isTodaySelected && periodStats && periodStats.date === activeDate ? periodStats : vehicle;
+  const statsMatchesVehicle =
+    Boolean(periodStats) &&
+    periodStats!.date === activeDate &&
+    (!periodStats!.vehicleId || periodStats!.vehicleId === vehicle.id);
+  const s = !isTodaySelected && statsMatchesVehicle && periodStats ? periodStats : vehicle;
+  const hasValidCoords =
+    Number.isFinite(tel.lat) &&
+    Number.isFinite(tel.lng) &&
+    !(Math.abs(tel.lat) < 0.0001 && Math.abs(tel.lng) < 0.0001);
+  const isLiveTelemetry = vehicle.status === 'MOVING' || vehicle.status === 'IDLE';
+  const liveBadge = isLiveTelemetry
+    ? { label: 'LIVE', cls: 'bg-vt-green text-white', pulse: true }
+    : vehicle.status === 'PARKED'
+      ? { label: 'STANDBY', cls: 'bg-[#1976d2] text-white', pulse: false }
+      : { label: 'OFFLINE', cls: 'bg-red-600 text-white', pulse: false };
 
   const mileageLabel =
     vehicle.category === 'EV'
@@ -176,11 +208,11 @@ export default function LiveDrawer({
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-extrabold text-white">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" /> REC
+                <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-extrabold ${liveBadge.cls}`}>
+                  <span className={`h-1.5 w-1.5 rounded-full bg-white ${liveBadge.pulse ? 'animate-pulse' : ''}`} /> {liveBadge.label}
                 </span>
                 <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusBgClass(vehicle.status)}`}>
-                  {vehicle.status} {vehicle.status === 'MOVING' ? `· ${Math.round(tel.speedKmph)} km/h` : ''}
+                  {vehicle.status.replace('_', ' ')} {vehicle.status === 'MOVING' ? `· ${Math.round(tel.speedKmph)} km/h` : ''}
                 </span>
                 {vehicle.immobilized && (
                   <span className="rounded-full bg-red-600/15 px-2 py-0.5 text-[10px] font-bold text-red-600">
@@ -192,7 +224,24 @@ export default function LiveDrawer({
               <p className="mt-0.5 line-clamp-2 text-xs font-semibold text-[#1976d2] dark:text-blue-400">
                 {tel.geofenceRelative || tel.address}
               </p>
-              <p className="mt-0.5 text-[11px] text-vt-muted">{tel.address}</p>
+              {tel.address && tel.address !== tel.geofenceRelative && (
+                <p className="mt-0.5 text-[11px] text-vt-muted">{tel.address}</p>
+              )}
+              {hasValidCoords && (
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px]">
+                  <span className="font-mono text-vt-muted">
+                    {tel.lat.toFixed(5)}, {tel.lng.toFixed(5)}
+                  </span>
+                  <a
+                    href={`https://www.google.com/maps?q=${tel.lat},${tel.lng}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-0.5 font-bold text-vt-green hover:underline"
+                  >
+                    Google Maps <ExternalLink className="h-2.5 w-2.5" />
+                  </a>
+                </div>
+              )}
             </div>
             <div className="shrink-0 text-right">
               <span className="inline-block rounded-lg bg-[#212121] px-2 py-1 font-display text-[11px] font-bold text-white">

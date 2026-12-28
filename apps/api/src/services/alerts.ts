@@ -65,10 +65,13 @@ export interface PreviousVehicleSnapshot {
 
 const lastFiredMap = new Map<string, number>();
 const prevStateMap = new Map<string, PreviousVehicleSnapshot>();
+const activeCorridorBreachSet = new Set<string>();
+const CORRIDOR_JITTER_KMPH = 3;
 
 export function resetAlertStateForTests() {
   lastFiredMap.clear();
   prevStateMap.clear();
+  activeCorridorBreachSet.clear();
 }
 
 export function renderAlertTemplate(
@@ -164,10 +167,17 @@ export function evaluateAlertRulesForVehicle(
   const doorOpened = Boolean(prev && !prev.doorOpen && vehicle.telemetry.doorOpen);
 
   // Built-in critical hardware alerts that fire immediately even without a custom rule
-  const pushCritical = (type: string, badge: string, title: string, subtitle: string, geofenceName?: string) => {
+  const pushCritical = (
+    type: string,
+    badge: string,
+    title: string,
+    subtitle: string,
+    geofenceName?: string,
+    cooldownMs = 30_000
+  ) => {
     const key = `builtin:${type}:${vehicle.id}`;
     const last = lastFiredMap.get(key) || 0;
-    if (now - last < 30_000) return;
+    if (now - last < cooldownMs) return;
     lastFiredMap.set(key, now);
     const critChannels: string[] = [];
     if (ctx.alertPreferences?.pushEnabled ?? true) critChannels.push('PUSH');
@@ -201,7 +211,7 @@ export function evaluateAlertRulesForVehicle(
       lat: vehicle.telemetry.lat,
       lng: vehicle.telemetry.lng,
       geofenceName,
-      channels: critChannels.length > 0 ? critChannels : ['PUSH'],
+      channels: critChannels.length > 0 ? critChannels : ['IN_APP'],
       ackStatus: 'NEW',
       createdAt: new Date(now).toISOString(),
     });
@@ -247,18 +257,28 @@ export function evaluateAlertRulesForVehicle(
       `Moving at ${Math.round(vehicle.telemetry.speedKmph)} km/h while ignition is OFF`
     );
   }
-  if (
-    typeof ctx.corridorSpeedLimitKmph === 'number' &&
-    ctx.corridorSpeedLimitKmph > 0 &&
-    vehicle.telemetry.speedKmph > ctx.corridorSpeedLimitKmph
-  ) {
-    pushCritical(
-      'Corridor Overspeed',
-      'CS',
-      `Corridor Speed Breach: ${vehicle.regNumber}`,
-      `${Math.round(vehicle.telemetry.speedKmph)} km/h exceeds ${ctx.corridorSpeedLimitKmph} km/h limit on ${ctx.corridorName || 'highway corridor'}`,
-      ctx.corridorName
-    );
+  const corridorKey = `${vehicle.id}:${ctx.corridorName || 'corridor'}`;
+  if (typeof ctx.corridorSpeedLimitKmph === 'number' && ctx.corridorSpeedLimitKmph > 0) {
+    const spd = vehicle.telemetry.speedKmph;
+    const isAlreadyBreaching = activeCorridorBreachSet.has(corridorKey);
+    const triggerLimit = isAlreadyBreaching
+      ? ctx.corridorSpeedLimitKmph
+      : ctx.corridorSpeedLimitKmph + CORRIDOR_JITTER_KMPH;
+    if (spd > triggerLimit) {
+      activeCorridorBreachSet.add(corridorKey);
+      const corridorCooldownMs =
+        Math.max(30, ctx.alertPreferences?.defaultCooldownSec || 180) * 1000;
+      pushCritical(
+        'Corridor Overspeed',
+        'CS',
+        `Corridor Speed Breach: ${vehicle.regNumber}`,
+        `${Math.round(spd)} km/h exceeds ${ctx.corridorSpeedLimitKmph} km/h limit on ${ctx.corridorName || 'highway corridor'}`,
+        ctx.corridorName,
+        corridorCooldownMs
+      );
+    } else if (spd <= ctx.corridorSpeedLimitKmph) {
+      activeCorridorBreachSet.delete(corridorKey);
+    }
   }
 
   // User-configured rules

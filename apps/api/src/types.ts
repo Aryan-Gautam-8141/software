@@ -57,6 +57,8 @@ export interface Tenant {
     logoUrl: string;
   };
   vehicleCount: number;
+  totalHierarchyVehicles?: number;
+  subTenantCount?: number;
   status: 'ACTIVE' | 'SUSPENDED';
   username?: string;
   timezone?: string;
@@ -128,6 +130,9 @@ export interface Vehicle {
   simNumber: string;
   simProvider: 'Airtel IoT' | 'Jio' | 'Vi' | 'BSNL';
   simApn: string;
+  secondarySimNumber?: string;
+  secondarySimProvider?: 'Airtel IoT' | 'Jio' | 'Vi' | 'BSNL';
+  secondarySimApn?: string;
   driverId?: string;
   driverName?: string;
   driverPhone?: string;
@@ -184,6 +189,8 @@ export interface Geofence {
   badge: string;
   address: string;
   assignedVehicleCount: number;
+  insideVehicleCount?: number;
+  insideVehicleRegs?: string[];
 }
 
 export interface Poi {
@@ -263,6 +270,8 @@ export interface Invoice {
   gstPct: number;
   gstInr: number;
   totalInr: number;
+  gstMode?: 'CGST_SGST' | 'IGST';
+  buyerGstin?: string;
   paymentMode: 'RAZORPAY_UPI' | 'CARD' | 'NEFT' | 'CASH_TECH' | 'PENDING';
   status: 'PAID' | 'PENDING' | 'PARTIAL';
   dueDate: string;
@@ -395,6 +404,8 @@ export interface RoleDefinition {
   id: string;
   name: string;
   scope: 'ADMIN' | 'TRANSPORTER' | 'USER' | 'TECHNICIAN' | 'SUPPORT';
+  description?: string;
+  isSystem?: boolean;
   userCount: number;
   authorities: string[];
 }
@@ -456,6 +467,28 @@ export interface UnregisteredDevice {
   lastSpeedKmph?: number;
   firstSeenAt: string;
   lastSeenAt: string;
+}
+
+export interface DeviceStockItem {
+  id: string;
+  tenantId: string;
+  imei: string;
+  protocol: 'AIS140' | 'GT06';
+  deviceModel: string;
+  vtsNumber?: string;
+  iccid?: string;
+  simNumber: string;
+  simProvider: 'Airtel IoT' | 'Jio' | 'Vi' | 'BSNL';
+  simApn: string;
+  secondarySimNumber?: string;
+  secondarySimProvider?: 'Airtel IoT' | 'Jio' | 'Vi' | 'BSNL';
+  secondarySimApn?: string;
+  isAis140: boolean;
+  hasNavic: boolean;
+  sosCount: number;
+  status: 'STOCK' | 'ASSIGNED';
+  assignedVehicleId?: string;
+  createdAt: string;
 }
 
 export interface UserRecord {

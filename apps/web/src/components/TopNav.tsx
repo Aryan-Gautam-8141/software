@@ -83,7 +83,7 @@ export default function TopNav({
   return (
     <>
       {/* Desktop & Mobile Top Bar (Fleettrack 56px clean horizontal bar) */}
-      <header className="no-print sticky top-0 z-[1000] h-14 overflow-x-clip bg-vt-card/95 backdrop-blur border-b border-vt-line shadow-sm">
+      <header className="no-print sticky top-0 z-[1000] h-14 overflow-x-clip border-b border-vt-line bg-vt-card shadow-sm">
         <div className="mx-auto flex h-full max-w-[1600px] items-center justify-between gap-2 px-2.5 sm:px-4">
           {/* Brand + inline live dot (zero overlap with content!) */}
           <div className="flex shrink-0 items-center gap-1.5">
@@ -240,7 +240,7 @@ export default function TopNav({
 
       {/* Mobile Bottom Thumb-Friendly Navigation Bar (< 768px) */}
       <nav
-        className="no-print pb-safe fixed bottom-0 left-0 right-0 z-[1000] flex items-stretch justify-around border-t border-vt-line bg-vt-card/95 pt-1.5 backdrop-blur md:hidden"
+        className="no-print pb-safe fixed bottom-0 left-0 right-0 z-[1000] flex items-stretch justify-around border-t border-vt-line bg-vt-card pt-1.5 shadow-[0_-4px_16px_rgba(16,32,26,0.06)] md:hidden"
         aria-label="Mobile Bottom Navigation"
       >
         {MOBILE_BOTTOM_TABS.map((item) => {

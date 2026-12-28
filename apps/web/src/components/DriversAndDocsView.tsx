@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Car,
@@ -40,6 +40,9 @@ interface DriversAndDocsViewProps {
   tolls: TollRecord[];
   expenses?: VehicleExpense[];
   vehicles?: Vehicle[];
+  initialSubTab?: 'DRIVERS' | 'DOCS' | 'TOLLS' | 'EXPENSES' | null;
+  initialVehicleId?: string | null;
+  onConsumeInitialContext?: () => void;
   onCall: (name: string, phone: string) => void;
   onAddDriver?: (payload: Record<string, unknown>) => Promise<void>;
   onUpdateDriver?: (id: string, payload: Record<string, unknown>) => Promise<void>;
@@ -119,6 +122,9 @@ export default function DriversAndDocsView({
   tolls,
   expenses = [],
   vehicles = [],
+  initialSubTab,
+  initialVehicleId,
+  onConsumeInitialContext,
   onCall,
   onAddDriver,
   onUpdateDriver,
@@ -220,6 +226,30 @@ export default function DriversAndDocsView({
   });
 
   const vehicleMap = useMemo(() => new Map(vehicles.map((v) => [v.id, v])), [vehicles]);
+
+  useEffect(() => {
+    if (!initialSubTab) return;
+    setSub(initialSubTab);
+    setConfirmDeleteId(null);
+    setFormErr('');
+    if (initialVehicleId) {
+      const matched = vehicles.find((v) => v.id === initialVehicleId);
+      if (initialSubTab === 'EXPENSES') {
+        setExpVehicleFilter(initialVehicleId);
+        setExpForm((prev) => ({ ...prev, vehicleId: initialVehicleId }));
+        setSearch('');
+      } else if (initialSubTab === 'DOCS') {
+        setDocForm((prev) => ({ ...prev, vehicleId: initialVehicleId }));
+        setDocStatusFilter('ALL');
+        setDocTypeFilter('ALL');
+        setSearch(matched ? matched.regNumber : '');
+      } else if (initialSubTab === 'TOLLS' && matched) {
+        setTollForm((prev) => ({ ...prev, vehicleReg: matched.regNumber }));
+        setSearch(matched.regNumber);
+      }
+    }
+    onConsumeInitialContext?.();
+  }, [initialSubTab, initialVehicleId, vehicles, onConsumeInitialContext]);
   const effectiveDocVehId =
     docForm.vehicleId && vehicleMap.has(docForm.vehicleId) ? docForm.vehicleId : vehicles[0]?.id || '';
   const effectiveExpVehId =

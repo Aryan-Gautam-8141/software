@@ -7,7 +7,7 @@ import type { TelemetryPoint, Vehicle } from '../types.js';
 import { evaluateAlertRulesForVehicle } from './alerts.js';
 import { bearingDegrees, buildGeofenceRelativeLabel, haversineMeters, isInsideGeofence } from './geo.js';
 import { fanOutOutboundWebhooks } from './integrations.js';
-import { applyTelemetryKpis, DEFAULT_OVERSPEED_LIMIT_KMPH } from './kpiMath.js';
+import { applyTelemetryKpis, DEFAULT_OVERSPEED_LIMIT_KMPH, getIstDateKey } from './kpiMath.js';
 import { dispatchAlertChannels } from './notifications.js';
 import { emitToTenant } from './socketRooms.js';
 import { forwardAis140DualIp } from './traccar.js';
@@ -53,6 +53,14 @@ export interface IngestResult {
 
 const MAX_TELEPORT_SPEED_KMPH = 250;
 const MAX_PLAYBACK_POINTS = 120;
+
+const prevInsidePoisMap = new Map<string, Set<string>>();
+let poiVisitsIstDate = '';
+
+export function resetPipelineCountersForTests() {
+  prevInsidePoisMap.clear();
+  poiVisitsIstDate = '';
+}
 
 export function recordUnregisteredDevice(input: TelemetryInput) {
   const nowIso = new Date().toISOString();
@@ -193,13 +201,24 @@ export function ingestTelemetry(io: SocketServer, input: TelemetryInput): Ingest
     (f) => f.category === 'CORRIDOR' && typeof f.speedLimitKmph === 'number' && f.speedLimitKmph > 0
   );
   const overspeedRule = state.alertRules.find((r) => r.enabled && r.eventType === 'Overspeed' && r.thresholdValue > 0);
+  const rawVehicleLimit = Number(v.attributes?.overspeedLimitKmph);
+  const vehicleSpeedLimitKmph =
+    Number.isFinite(rawVehicleLimit) && rawVehicleLimit >= 20 && rawVehicleLimit <= 200
+      ? rawVehicleLimit
+      : undefined;
   const activeSpeedLimitKmph =
-    activeCorridor?.speedLimitKmph ?? overspeedRule?.thresholdValue ?? DEFAULT_OVERSPEED_LIMIT_KMPH;
+    activeCorridor?.speedLimitKmph && vehicleSpeedLimitKmph
+      ? Math.min(activeCorridor.speedLimitKmph, vehicleSpeedLimitKmph)
+      : activeCorridor?.speedLimitKmph ??
+        vehicleSpeedLimitKmph ??
+        overspeedRule?.thresholdValue ??
+        DEFAULT_OVERSPEED_LIMIT_KMPH;
 
-  // Detect harsh braking, towing, and safe-parking violation before replacing telemetry
+  // Detect harsh braking, rapid acceleration, towing, and safe-parking violation before replacing telemetry
   const prevTelemetry = v.telemetry;
   const prevSpeed = prevTelemetry.speedKmph;
   const harshBraking = prevSpeed - clampedSpeed >= 25 && dtSec > 0 && dtSec <= 10;
+  const rapidAccel = clampedSpeed - prevSpeed >= 25 && dtSec > 0 && dtSec <= 10;
   const safeParkingMoved = v.safeParking.enabled && (clampedSpeed > 3 || movedM > 50);
   const towing = !point.ignition && clampedSpeed > 8 && movedM > 40;
 
@@ -247,6 +266,56 @@ export function ingestTelemetry(io: SocketServer, input: TelemetryInput): Ingest
       towing,
     },
   });
+
+  // Automated POI visit tracking (with IST daily rollover) — counts real outside -> inside transitions
+  const curIstDay = getIstDateKey(recordedIso);
+  if (poiVisitsIstDate && poiVisitsIstDate !== curIstDay) {
+    for (const p of state.pois) {
+      if (p.visitsToday !== 0) {
+        p.visitsToday = 0;
+        emitToTenant(io, p.tenantId, 'poi:updated', p);
+      }
+    }
+  }
+  poiVisitsIstDate = curIstDay;
+  const curInsidePois = new Set<string>();
+  for (const p of state.pois) {
+    if (haversineMeters({ lat: point.lat, lng: point.lng }, { lat: p.lat, lng: p.lng }) <= Math.max(25, p.toleranceM)) {
+      curInsidePois.add(p.id);
+    }
+  }
+  const prevPois = prevInsidePoisMap.get(v.id);
+  if (prevPois) {
+    for (const poiId of curInsidePois) {
+      if (!prevPois.has(poiId)) {
+        const poiObj = state.pois.find((p) => p.id === poiId);
+        if (poiObj) {
+          poiObj.visitsToday += 1;
+          emitToTenant(io, poiObj.tenantId, 'poi:updated', poiObj);
+        }
+      }
+    }
+  }
+  prevInsidePoisMap.set(v.id, curInsidePois);
+
+  // Automated Driver R.A.G. incident counters (harsh braking / rapid accel / overspeed -> assigned driver scorecard)
+  const triggeredOverspeed = newAlerts.some((a) => a.type === 'Overspeed' || a.type === 'Corridor Overspeed');
+  if (harshBraking || rapidAccel || triggeredOverspeed) {
+    const driver = state.drivers.find(
+      (d) => (v.driverId && d.id === v.driverId) || d.assignedVehicleId === v.id
+    );
+    if (driver) {
+      if (harshBraking) driver.harshBraking += 1;
+      if (rapidAccel) driver.rapidAccel += 1;
+      if (triggeredOverspeed) driver.overspeedCount += 1;
+      driver.ragScore = Math.max(
+        0,
+        Math.min(100, 100 - driver.harshBraking * 3 - driver.rapidAccel * 2 - driver.overspeedCount * 2)
+      );
+      driver.safetyGrade = driver.ragScore >= 80 ? 'G' : driver.ragScore >= 60 ? 'A' : 'R';
+      emitToTenant(io, driver.tenantId, 'driver:updated', driver);
+    }
+  }
 
   for (const alt of newAlerts) {
     state.alerts.unshift(alt);

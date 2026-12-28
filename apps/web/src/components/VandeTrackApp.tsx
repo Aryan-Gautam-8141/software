@@ -10,6 +10,7 @@ import type {
   LangKey,
   TabKey,
   TelemetryPoint,
+  Tenant,
   UserMode,
   Vehicle,
 } from '@/lib/types';
@@ -27,6 +28,7 @@ import {
 import { createOfflineBootstrap } from '@/lib/offlineFallback';
 import { playAlertBeep } from '@/lib/format';
 import { registerAndroidBackButton } from '@/lib/nativeBridge';
+import { applyBrandThemeVars, DEFAULT_BRAND_ACCENT, DEFAULT_BRAND_PRIMARY } from '@/lib/theme';
 import TopNav from './TopNav';
 import LoginView from './LoginView';
 import VehiclesView from './VehiclesView';
@@ -45,10 +47,47 @@ import {
   EditVehicleModal,
   ImmobilizerModal,
   QuickActionSheetModal,
+  SafeParkingModal,
   ShareLinkModal,
 } from './Modals';
 
 const LiveMap = dynamic(() => import('./LiveMap'), { ssr: false });
+
+function recomputeTenantVehicleCounts(tenants: Tenant[], vehicles: Vehicle[]): Tenant[] {
+  const directMap = new Map<string, number>();
+  for (const v of vehicles) {
+    directMap.set(v.tenantId, (directMap.get(v.tenantId) || 0) + 1);
+  }
+  const childrenMap = new Map<string, string[]>();
+  for (const t of tenants) {
+    if (t.parentId) {
+      const list = childrenMap.get(t.parentId) || [];
+      list.push(t.id);
+      childrenMap.set(t.parentId, list);
+    }
+  }
+  const sumTree = (rootId: string): number => {
+    let total = 0;
+    const seen = new Set<string>([rootId]);
+    const stack = [rootId];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      total += directMap.get(cur) || 0;
+      for (const childId of childrenMap.get(cur) || []) {
+        if (!seen.has(childId)) {
+          seen.add(childId);
+          stack.push(childId);
+        }
+      }
+    }
+    return total;
+  };
+  return tenants.map((t) => ({
+    ...t,
+    vehicleCount: directMap.get(t.id) || 0,
+    totalHierarchyVehicles: sumTree(t.id),
+  }));
+}
 
 export default function VandeTrackApp() {
   const [shareToken, setShareToken] = useState<string | null>(null);
@@ -77,10 +116,17 @@ export default function VandeTrackApp() {
   const [mode, setMode] = useState<UserMode>('BUSINESS');
   const [dark, setDark] = useState(false);
   const [brandName, setBrandName] = useState('VandeTrack');
+  const [brandColors, setBrandColors] = useState({
+    primary: DEFAULT_BRAND_PRIMARY,
+    accent: DEFAULT_BRAND_ACCENT,
+  });
 
   const [selectedVehicleId, setSelectedVehicleId] = useState<string | null>(null);
   const [selectedPeriodStats, setSelectedPeriodStats] = useState<PeriodStats | null>(null);
   const [pendingReportKey, setPendingReportKey] = useState<string | null>(null);
+  const [pendingReportVehicleId, setPendingReportVehicleId] = useState<string | null>(null);
+  const [pendingDriversSubTab, setPendingDriversSubTab] = useState<'DRIVERS' | 'DOCS' | 'TOLLS' | 'EXPENSES' | null>(null);
+  const [pendingDriversVehicleId, setPendingDriversVehicleId] = useState<string | null>(null);
   const [playbackVehicle, setPlaybackVehicle] = useState<Vehicle | null>(null);
   const [geofencePickerMode, setGeofencePickerMode] = useState(false);
   const [geofencePrefill, setGeofencePrefill] = useState<GeofencePrefill | null>(null);
@@ -88,6 +134,7 @@ export default function VandeTrackApp() {
   const [restoreMapView, setRestoreMapView] = useState<SavedMapView | null>(null);
   const [locateTick, setLocateTick] = useState(0);
   const [quickSheetVehicle, setQuickSheetVehicle] = useState<Vehicle | null>(null);
+  const [safeParkingVehicle, setSafeParkingVehicle] = useState<Vehicle | null>(null);
   const [editVehicle, setEditVehicle] = useState<Vehicle | null>(null);
   const [immobilizeVehicle, setImmobilizeVehicle] = useState<Vehicle | null>(null);
   const [shareVehicle, setShareVehicle] = useState<Vehicle | null>(null);
@@ -146,6 +193,24 @@ export default function VandeTrackApp() {
     setAuthChecked(true);
   }, []);
 
+  // Live 10-second polling when viewing a public ?share=<token> link
+  useEffect(() => {
+    if (!shareToken || shareError) return;
+    const poll = setInterval(() => {
+      fetch(`${getApiUrl()}/api/public/share/${encodeURIComponent(shareToken)}?format=json`)
+        .then(async (res) => {
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            throw new Error(body.error || 'Share link expired');
+          }
+          return res.json();
+        })
+        .then((payload) => setSharedData(payload))
+        .catch((err) => setShareError(err instanceof Error ? err.message : 'Share link expired'));
+    }, 10_000);
+    return () => clearInterval(poll);
+  }, [shareToken, shareError]);
+
   // 15s clock tick so "5s ago" / "2m ago" freshness pills stay accurate
   useEffect(() => {
     const timer = setInterval(() => setClockTick((n) => n + 1), 15_000);
@@ -167,8 +232,10 @@ export default function VandeTrackApp() {
       setIsOfflineDemo(false);
       const rootTheme = res.tenants?.[0]?.theme;
       if (rootTheme?.brandName) setBrandName(rootTheme.brandName);
-      if (rootTheme?.primary) document.documentElement.style.setProperty('--vt-green', rootTheme.primary);
-      if (rootTheme?.accent) document.documentElement.style.setProperty('--vt-orange', rootTheme.accent);
+      setBrandColors({
+        primary: rootTheme?.primary || DEFAULT_BRAND_PRIMARY,
+        accent: rootTheme?.accent || DEFAULT_BRAND_ACCENT,
+      });
     } catch {
       setData(createOfflineBootstrap());
       setIsOfflineDemo(true);
@@ -188,7 +255,8 @@ export default function VandeTrackApp() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
-  }, [dark]);
+    applyBrandThemeVars(brandColors.primary, brandColors.accent, dark);
+  }, [dark, brandColors]);
 
   // Keyboard Ctrl+K / Escape
   useEffect(() => {
@@ -210,6 +278,7 @@ export default function VandeTrackApp() {
     void registerAndroidBackButton(() => {
       if (showSearch) { setShowSearch(false); return true; }
       if (showAddVehicle) { setShowAddVehicle(false); return true; }
+      if (safeParkingVehicle) { setSafeParkingVehicle(null); return true; }
       if (shareVehicle) { setShareVehicle(null); return true; }
       if (editVehicle) { setEditVehicle(null); return true; }
       if (immobilizeVehicle) { setImmobilizeVehicle(null); return true; }
@@ -222,7 +291,7 @@ export default function VandeTrackApp() {
       return false;
     }).then((fn) => { cleanup = fn; });
     return () => cleanup();
-  }, [showSearch, showAddVehicle, shareVehicle, editVehicle, immobilizeVehicle, quickSheetVehicle, activeAnnouncement, geofencePickerMode, playbackVehicle, selectedVehicleId, activeTab]);
+  }, [showSearch, showAddVehicle, safeParkingVehicle, shareVehicle, editVehicle, immobilizeVehicle, quickSheetVehicle, activeAnnouncement, geofencePickerMode, playbackVehicle, selectedVehicleId, activeTab]);
 
   // Real-time Socket.IO subscription (reconnects automatically when apiUrlVersion increments!)
   useEffect(() => {
@@ -327,11 +396,15 @@ export default function VandeTrackApp() {
     });
 
     socket.on('vehicle:created', (veh: Vehicle) => {
-      setData((prev) =>
-        prev && !prev.vehicles.some((v) => v.id === veh.id)
-          ? { ...prev, vehicles: [veh, ...prev.vehicles] }
-          : prev
-      );
+      setData((prev) => {
+        if (!prev || prev.vehicles.some((v) => v.id === veh.id)) return prev;
+        const nextVehicles = [veh, ...prev.vehicles];
+        return {
+          ...prev,
+          vehicles: nextVehicles,
+          tenants: recomputeTenantVehicleCounts(prev.tenants, nextVehicles),
+        };
+      });
     });
 
     socket.on('vehicle:updated', (veh: Vehicle) => {
@@ -388,10 +461,28 @@ export default function VandeTrackApp() {
       setData((prev) => (prev ? { ...prev, alertPreferences: prefs } : prev));
     });
 
-    socket.on('vehicle:deleted', ({ id }: { id: string }) => {
+    socket.on('poi:updated', (poi: BootstrapPayload['pois'][0]) => {
       setData((prev) =>
-        prev ? { ...prev, vehicles: prev.vehicles.filter((v) => v.id !== id) } : prev
+        prev ? { ...prev, pois: prev.pois.map((p) => (p.id === poi.id ? poi : p)) } : prev
       );
+    });
+
+    socket.on('driver:updated', (drv: BootstrapPayload['drivers'][0]) => {
+      setData((prev) =>
+        prev ? { ...prev, drivers: prev.drivers.map((d) => (d.id === drv.id ? drv : d)) } : prev
+      );
+    });
+
+    socket.on('vehicle:deleted', ({ id }: { id: string }) => {
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextVehicles = prev.vehicles.filter((v) => v.id !== id);
+        return {
+          ...prev,
+          vehicles: nextVehicles,
+          tenants: recomputeTenantVehicleCounts(prev.tenants, nextVehicles),
+        };
+      });
       setSelectedVehicleId((cur) => (cur === id ? null : cur));
       setPlaybackVehicle((cur) => (cur?.id === id ? null : cur));
       setEditVehicle((cur) => (cur?.id === id ? null : cur));
@@ -562,29 +653,56 @@ export default function VandeTrackApp() {
 
   const handleOpenVehicleLive = (v: Vehicle) => {
     setSelectedVehicleId(v.id);
+    setSelectedPeriodStats(null);
     setPlaybackVehicle(null);
     setActiveTab('map');
+  };
+
+  const handleOpenPlayback = async (v: Vehicle) => {
+    const validLocal = (v.playbackHistory || []).filter(
+      (p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && !(Math.abs(p.lat) < 0.0001 && Math.abs(p.lng) < 0.0001)
+    );
+    let points = validLocal;
+    if (!isOfflineDemo) {
+      try {
+        const res = await apiFetch<{ points: TelemetryPoint[] }>(`/api/vehicles/${v.id}/playback`);
+        const validRemote = (res.points || []).filter(
+          (p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && !(Math.abs(p.lat) < 0.0001 && Math.abs(p.lng) < 0.0001)
+        );
+        if (validRemote.length > 0) points = validRemote;
+      } catch {
+        // Fall back to local playbackHistory
+      }
+    }
+    const hasFix =
+      Number.isFinite(v.telemetry?.lat) &&
+      Number.isFinite(v.telemetry?.lng) &&
+      !(Math.abs(v.telemetry.lat) < 0.0001 && Math.abs(v.telemetry.lng) < 0.0001);
+    if (points.length === 0 && !hasFix) {
+      showToast(`No GPS route recorded yet for ${v.regNumber} — playback unlocks once the tracker sends location fixes.`);
+      return;
+    }
+    setSelectedVehicleId(v.id);
+    setSelectedPeriodStats(null);
+    setPlaybackVehicle({ ...v, playbackHistory: points });
+    setActiveTab('map');
+    if (points.length < 2) {
+      showToast(`Only 1 GPS point recorded so far for ${v.regNumber} — full animated route builds as it moves.`);
+    }
   };
 
   const handleQuickAction = async (action: string) => {
     const v = quickSheetVehicle;
     setQuickSheetVehicle(null);
     if (!v) return;
+    const hasFix =
+      Number.isFinite(v.telemetry?.lat) &&
+      Number.isFinite(v.telemetry?.lng) &&
+      !(Math.abs(v.telemetry.lat) < 0.0001 && Math.abs(v.telemetry.lng) < 0.0001);
     switch (action) {
       case 'safe_parking':
         if (guardOffline()) return;
-        try {
-          const spRes = await apiFetch<{ vehicle: Vehicle }>(`/api/vehicles/${v.id}/safe-parking`, {
-            method: 'POST',
-            body: JSON.stringify({ enabled: !v.safeParking.enabled }),
-          });
-          setData((prev) =>
-            prev ? { ...prev, vehicles: prev.vehicles.map((x) => (x.id === v.id ? spRes.vehicle : x)) } : prev
-          );
-          showToast(`Safe Parking ${spRes.vehicle.safeParking.enabled ? 'ENABLED' : 'OFF'} for ${v.regNumber}`);
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Failed to toggle Safe Parking');
-        }
+        setSafeParkingVehicle(v);
         break;
       case 'immobilize':
         if (guardOffline()) return;
@@ -595,25 +713,44 @@ export default function VandeTrackApp() {
         setShareVehicle(v);
         break;
       case 'playback':
-        setSelectedVehicleId(v.id);
-        setPlaybackVehicle(v);
-        setActiveTab('map');
+        void handleOpenPlayback(v);
         break;
       case 'edit':
         if (guardOffline()) return;
         setEditVehicle(v);
         break;
       case 'fuel':
-        setPendingReportKey('fuel_fill_drain');
+        setPendingReportKey(v.category === 'EV' ? 'ev_bms' : 'fuel_fill_drain');
+        setPendingReportVehicleId(v.id);
         setActiveTab('reports');
         break;
       case 'expenses':
+        setPendingDriversSubTab('EXPENSES');
+        setPendingDriversVehicleId(v.id);
         setActiveTab('drivers');
         break;
       case 'reminder':
+        setPendingDriversSubTab('DOCS');
+        setPendingDriversVehicleId(v.id);
         setActiveTab('drivers');
         break;
       case 'geofence':
+        if (hasFix) {
+          setGeofencePrefill({
+            lat: Number(v.telemetry.lat.toFixed(6)),
+            lng: Number(v.telemetry.lng.toFixed(6)),
+            address: v.telemetry.geofenceRelative || v.telemetry.address || `${v.regNumber} current location`,
+            suggestedName: `${v.regNumber} Zone`,
+          });
+        } else {
+          setGeofencePrefill({
+            lat: 26.9124,
+            lng: 75.7873,
+            address: '',
+            suggestedName: `${v.regNumber} Zone`,
+          });
+          showToast(`${v.regNumber} awaits its first GPS fix — search an address or click the map to place its GeoFence.`);
+        }
         setActiveTab('geofences');
         break;
     }
@@ -621,13 +758,29 @@ export default function VandeTrackApp() {
 
   const handlePing = async (vehicleId?: string) => {
     if (guardOffline()) return;
-    const targetId = vehicleId || data.vehicles[0]?.id;
-    if (!targetId) return;
+    // When no specific vehicle is selected (Map toolbar Refresh), sync ALL live fleet positions!
+    if (!vehicleId) {
+      try {
+        const res = await apiFetch<{ vehicles: Vehicle[] }>('/api/vehicles');
+        setData((prev) => (prev ? { ...prev, vehicles: res.vehicles } : prev));
+        const moving = res.vehicles.filter((v) => v.status === 'MOVING').length;
+        showToast(`Synced ${res.vehicles.length} live vehicles (${moving} moving)`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Fleet sync failed');
+      }
+      return;
+    }
     try {
-      const res = await apiFetch<{ status: string; fixAgeSec: number; socketConnected: boolean }>(
-        `/api/vehicles/${targetId}/ping`,
+      const res = await apiFetch<{ status: string; fixAgeSec: number; socketConnected: boolean; vehicle?: Vehicle }>(
+        `/api/vehicles/${vehicleId}/ping`,
         { method: 'POST' }
       );
+      if (res.vehicle) {
+        const updatedVeh = res.vehicle;
+        setData((prev) =>
+          prev ? { ...prev, vehicles: prev.vehicles.map((v) => (v.id === updatedVeh.id ? updatedVeh : v)) } : prev
+        );
+      }
       showToast(
         res.socketConnected
           ? `Live TCP socket connected (last fix ${res.fixAgeSec}s ago)`
@@ -709,14 +862,20 @@ export default function VandeTrackApp() {
                       setSelectedPeriodStats(null);
                       setPlaybackVehicle(null);
                     }}
-                    onPlayback={(v) => setPlaybackVehicle(v)}
+                    onPlayback={(v) => void handleOpenPlayback(v)}
                     onImmobilize={(v) => {
                       if (!guardOffline()) setImmobilizeVehicle(v);
                     }}
                     onShare={(v) => {
                       if (!guardOffline()) setShareVehicle(v);
                     }}
-                    onCallDriver={(v) => handleCall(v.driverName || 'Driver', 'DRIVER', v.driverPhone || '+91-98000-00000')}
+                    onCallDriver={(v) => {
+                      if (!v.driverPhone) {
+                        showToast(`No driver phone assigned to ${v.regNumber} — assign a driver under Drivers.`);
+                        return;
+                      }
+                      void handleCall(v.driverName || v.regNumber, 'DRIVER', v.driverPhone);
+                    }}
                     onPing={handlePing}
                     onToggleSafeParking={async (v) => {
                       if (guardOffline()) return;
@@ -741,6 +900,17 @@ export default function VandeTrackApp() {
                     }}
                     onSelectDate={async (isoDate) => {
                       if (isOfflineDemo) return;
+                      const todayIst = new Intl.DateTimeFormat('en-CA', {
+                        timeZone: 'Asia/Kolkata',
+                        year: 'numeric',
+                        month: '2-digit',
+                        day: '2-digit',
+                      }).format(new Date());
+                      if (isoDate === todayIst) {
+                        setSelectedPeriodStats(null);
+                        setPlaybackVehicle(null);
+                        return;
+                      }
                       try {
                         const [pbRes, statsRes] = await Promise.all([
                           apiFetch<{ points: TelemetryPoint[]; matchCount?: number }>(
@@ -750,11 +920,13 @@ export default function VandeTrackApp() {
                             `/api/vehicles/${selectedVehicle.id}/stats?date=${encodeURIComponent(isoDate)}`
                           ),
                         ]);
-                        setSelectedPeriodStats(statsRes);
+                        setSelectedPeriodStats({ ...statsRes, vehicleId: selectedVehicle.id });
                         if (pbRes.points.length === 0) {
                           showToast(`No recorded GPS points for ${isoDate}`);
+                          setPlaybackVehicle(null);
+                        } else {
+                          setPlaybackVehicle({ ...selectedVehicle, playbackHistory: pbRes.points });
                         }
-                        setPlaybackVehicle({ ...selectedVehicle, playbackHistory: pbRes.points });
                       } catch (err) {
                         showToast(err instanceof Error ? err.message : 'Unable to load stats for selected date');
                       }
@@ -769,7 +941,13 @@ export default function VandeTrackApp() {
                   geofences={data.geofences}
                   pois={data.pois}
                   selectedId={selectedVehicleId}
-                  onSelectVehicle={(v) => setSelectedVehicleId(v.id)}
+                  onSelectVehicle={(v) => {
+                    if (v.id !== selectedVehicleId) {
+                      setSelectedPeriodStats(null);
+                      setPlaybackVehicle(null);
+                    }
+                    setSelectedVehicleId(v.id);
+                  }}
                   playbackVehicle={playbackVehicle}
                   onClosePlayback={() => setPlaybackVehicle(null)}
                   onRefreshPing={handlePing}
@@ -804,7 +982,11 @@ export default function VandeTrackApp() {
             tolls={data.tolls}
             scheduledReports={data.scheduledReports}
             initialReportKey={pendingReportKey}
-            onConsumeInitialReport={() => setPendingReportKey(null)}
+            initialVehicleId={pendingReportVehicleId}
+            onConsumeInitialReport={() => {
+              setPendingReportKey(null);
+              setPendingReportVehicleId(null);
+            }}
             onCreateSchedule={async (payload) => {
               if (guardOffline()) return;
               const item = await apiFetch<BootstrapPayload['scheduledReports'][0]>('/api/scheduled-reports', {
@@ -970,6 +1152,12 @@ export default function VandeTrackApp() {
             tolls={data.tolls}
             expenses={data.expenses || []}
             vehicles={data.vehicles}
+            initialSubTab={pendingDriversSubTab}
+            initialVehicleId={pendingDriversVehicleId}
+            onConsumeInitialContext={() => {
+              setPendingDriversSubTab(null);
+              setPendingDriversVehicleId(null);
+            }}
             onCall={(name, phone) => void handleCall(name, 'DRIVER', phone)}
             onAddDriver={async (payload) => {
               if (guardOffline()) return;
@@ -1099,12 +1287,19 @@ export default function VandeTrackApp() {
           <GeofencesView
             geofences={data.geofences}
             pois={data.pois}
+            vehicles={data.vehicles}
             prefill={geofencePrefill}
             onClearPrefill={() => setGeofencePrefill(null)}
             onOpenMapPicker={() => {
               setSelectedVehicleId(null);
               setPlaybackVehicle(null);
               setGeofencePickerMode(true);
+              setActiveTab('map');
+            }}
+            onFocusOnMap={(lat, lng, zoom = 14) => {
+              setSelectedVehicleId(null);
+              setPlaybackVehicle(null);
+              setRestoreMapView({ lat, lng, zoom });
               setActiveTab('map');
             }}
             onCancelCreate={() => {
@@ -1184,6 +1379,7 @@ export default function VandeTrackApp() {
         {activeTab === 'dealer' && (
           <DealerHubView
             tenants={data.tenants}
+            vehicles={data.vehicles}
             coinTransactions={data.coinTransactions}
             invoices={data.invoices}
             jobSheets={data.jobSheets}
@@ -1193,6 +1389,126 @@ export default function VandeTrackApp() {
             callLogs={data.callLogs}
             announcements={data.announcements}
             roles={data.roles}
+            users={data.users || []}
+            authorityCatalog={data.authorityCatalog || []}
+            currentUserId={authUser?.id}
+            canManageRoles={Boolean(authUser?.authorities?.includes('ALL_AUTHORITIES'))}
+            canManageTenants={Boolean(
+              authUser?.authorities?.some((a) =>
+                a === 'ALL_AUTHORITIES' || a === 'COIN_BANKING_AUTHORITY' || a === 'SUPPORT_BILLING_AUTHORITY'
+              )
+            )}
+            onCreateTenant={async (payload) => {
+              if (guardOffline()) return;
+              const res = await apiFetch<{
+                tenant: BootstrapPayload['tenants'][0];
+                user: NonNullable<BootstrapPayload['users']>[0];
+                roles?: BootstrapPayload['roles'];
+              }>('/api/tenants', {
+                method: 'POST',
+                body: JSON.stringify(payload),
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      tenants: [...prev.tenants, res.tenant],
+                      users: [...(prev.users || []), res.user],
+                      roles: res.roles || prev.roles,
+                    }
+                  : prev
+              );
+              showToast(`Organization "${res.tenant.name}" created (login: ${res.user.email})`);
+            }}
+            onUpdateTenant={async (id, payload) => {
+              if (guardOffline()) return;
+              const res = await apiFetch<{
+                tenant: BootstrapPayload['tenants'][0];
+                tenants: BootstrapPayload['tenants'];
+              }>(`/api/tenants/${id}`, {
+                method: 'PATCH',
+                body: JSON.stringify(payload),
+              });
+              setData((prev) => (prev ? { ...prev, tenants: res.tenants } : prev));
+              showToast(`Organization "${res.tenant.name}" updated`);
+            }}
+            onDeleteTenant={async (id) => {
+              if (guardOffline()) return;
+              const res = await apiFetch<{
+                ok: boolean;
+                tenants: BootstrapPayload['tenants'];
+                roles?: BootstrapPayload['roles'];
+              }>(`/api/tenants/${id}`, { method: 'DELETE' });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      tenants: res.tenants,
+                      users: (prev.users || []).filter((u) => u.tenantId !== id),
+                      roles: res.roles || prev.roles,
+                    }
+                  : prev
+              );
+              showToast('Organization deleted');
+            }}
+            onCreateRole={async (payload) => {
+              if (guardOffline()) return;
+              const role = await apiFetch<BootstrapPayload['roles'][0]>('/api/roles', {
+                method: 'POST',
+                body: JSON.stringify(payload),
+              });
+              setData((prev) => (prev ? { ...prev, roles: [...prev.roles, role] } : prev));
+              showToast(`Role "${role.name}" created`);
+            }}
+            onUpdateRole={async (id, payload) => {
+              if (guardOffline()) return;
+              const res = await apiFetch<{ role: BootstrapPayload['roles'][0]; syncedUsers: number }>(`/api/roles/${id}`, {
+                method: 'PATCH',
+                body: JSON.stringify(payload),
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      roles: prev.roles.map((r) => (r.id === id ? res.role : r)),
+                      users: (prev.users || []).map((u) =>
+                        u.roleId === id ? { ...u, authorities: [...res.role.authorities] } : u
+                      ),
+                    }
+                  : prev
+              );
+              showToast(
+                res.syncedUsers > 0
+                  ? `Role "${res.role.name}" saved & synced to ${res.syncedUsers} user(s)`
+                  : `Role "${res.role.name}" saved`
+              );
+            }}
+            onDeleteRole={async (id) => {
+              if (guardOffline()) return;
+              await apiFetch(`/api/roles/${id}`, { method: 'DELETE' });
+              setData((prev) => (prev ? { ...prev, roles: prev.roles.filter((r) => r.id !== id) } : prev));
+              showToast('Custom role deleted');
+            }}
+            onAssignUserRole={async (userId, roleId) => {
+              if (guardOffline()) return;
+              const res = await apiFetch<{
+                user: NonNullable<BootstrapPayload['users']>[0];
+                roles: BootstrapPayload['roles'];
+              }>(`/api/users/${userId}/role`, {
+                method: 'PATCH',
+                body: JSON.stringify({ roleId }),
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      roles: res.roles,
+                      users: (prev.users || []).map((u) => (u.id === userId ? res.user : u)),
+                    }
+                  : prev
+              );
+              showToast(`Updated role for ${res.user.name}`);
+            }}
             onTransferCoins={async (toTenantId, amount, note) => {
               if (guardOffline()) return;
               const res = await apiFetch<{
@@ -1221,6 +1537,29 @@ export default function VandeTrackApp() {
               );
               showToast(`Transferred ${amount} coins to ${res.to.name}`);
             }}
+            onRechargeWallet={async (amountInr) => {
+              if (guardOffline()) return;
+              const res = await apiFetch<{
+                ok: boolean;
+                alertWalletInr: number;
+                tx: BootstrapPayload['coinTransactions'][0];
+              }>('/api/wallet/recharge', {
+                method: 'POST',
+                body: JSON.stringify({ amountInr }),
+              });
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      tenants: prev.tenants.map((t, idx) =>
+                        idx === 0 || t.id === authUser?.tenantId ? { ...t, alertWalletInr: res.alertWalletInr } : t
+                      ),
+                      coinTransactions: [res.tx, ...prev.coinTransactions],
+                    }
+                  : prev
+              );
+              showToast(`Alert wallet credited with ₹${amountInr.toLocaleString('en-IN')}`);
+            }}
             onCreateInvoice={async (payload) => {
               if (guardOffline()) return;
               const inv = await apiFetch<BootstrapPayload['invoices'][0]>('/api/invoices', {
@@ -1230,16 +1569,22 @@ export default function VandeTrackApp() {
               setData((prev) => (prev ? { ...prev, invoices: [inv, ...prev.invoices] } : prev));
               showToast(`GST Invoice ${inv.invoiceNumber} created!`);
             }}
-            onUpdateInvoice={async (id, status) => {
+            onUpdateInvoice={async (id, status, paymentMode) => {
               if (guardOffline()) return;
               const updated = await apiFetch<BootstrapPayload['invoices'][0]>(`/api/invoices/${id}`, {
                 method: 'PATCH',
-                body: JSON.stringify({ status }),
+                body: JSON.stringify({ status, ...(paymentMode ? { paymentMode } : {}) }),
               });
               setData((prev) =>
                 prev ? { ...prev, invoices: prev.invoices.map((i) => (i.id === id ? updated : i)) } : prev
               );
               showToast(`Invoice ${updated.invoiceNumber} marked ${updated.status}`);
+            }}
+            onDeleteInvoice={async (id) => {
+              if (guardOffline()) return;
+              await apiFetch(`/api/invoices/${id}`, { method: 'DELETE' });
+              setData((prev) => (prev ? { ...prev, invoices: prev.invoices.filter((i) => i.id !== id) } : prev));
+              showToast('Draft invoice deleted');
             }}
             onCreateJobSheet={async (payload) => {
               if (guardOffline()) return;
@@ -1287,6 +1632,14 @@ export default function VandeTrackApp() {
               setData((prev) => (prev ? { ...prev, fitmentCertificates: [cert, ...prev.fitmentCertificates] } : prev));
               showToast(`Issued ${cert.certificateNo}!`);
               return cert;
+            }}
+            onDeleteCert={async (id) => {
+              if (guardOffline()) return;
+              await apiFetch(`/api/fitment-certs/${id}`, { method: 'DELETE' });
+              setData((prev) =>
+                prev ? { ...prev, fitmentCertificates: prev.fitmentCertificates.filter((c) => c.id !== id) } : prev
+              );
+              showToast('Fitment certificate removed');
             }}
             onInitiateCall={(name, type, phone) => handleCall(name, type, phone)}
             onCreateTicket={async (subject, ticketType, vehicleReg) => {
@@ -1377,8 +1730,7 @@ export default function VandeTrackApp() {
             onApplyBrandPreview={async (name, primary, accent, customDomain) => {
               if (isOfflineDemo || !data.tenants[0]) {
                 setBrandName(name);
-                document.documentElement.style.setProperty('--vt-green', primary);
-                document.documentElement.style.setProperty('--vt-orange', accent);
+                setBrandColors({ primary, accent });
                 showToast(`White-label theme preview: ${name}`);
                 return;
               }
@@ -1390,8 +1742,7 @@ export default function VandeTrackApp() {
                 }),
               });
               setBrandName(name);
-              document.documentElement.style.setProperty('--vt-green', primary);
-              document.documentElement.style.setProperty('--vt-orange', accent);
+              setBrandColors({ primary, accent });
               setData((prev) =>
                 prev ? { ...prev, tenants: prev.tenants.map((t) => (t.id === updated.id ? updated : t)) } : prev
               );
@@ -1418,15 +1769,18 @@ export default function VandeTrackApp() {
                 method: 'POST',
                 body: JSON.stringify({ regNumber, simNumber, isAis140: protocol === 'AIS140' }),
               });
-              setData((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      vehicles: [v, ...prev.vehicles],
-                      unregisteredDevices: (prev.unregisteredDevices || []).filter((d) => d.imei !== imei),
-                    }
-                  : prev
-              );
+              setData((prev) => {
+                if (!prev) return prev;
+                const nextVehicles = prev.vehicles.some((x) => x.id === v.id)
+                  ? prev.vehicles
+                  : [v, ...prev.vehicles];
+                return {
+                  ...prev,
+                  vehicles: nextVehicles,
+                  tenants: recomputeTenantVehicleCounts(prev.tenants, nextVehicles),
+                  unregisteredDevices: (prev.unregisteredDevices || []).filter((d) => d.imei !== imei),
+                };
+              });
               showToast(`Onboarded ${v.regNumber} (${v.imei})`);
             }}
           />
@@ -1441,6 +1795,29 @@ export default function VandeTrackApp() {
         />
       )}
 
+      {safeParkingVehicle && (
+        <SafeParkingModal
+          vehicle={safeParkingVehicle}
+          onClose={() => setSafeParkingVehicle(null)}
+          onSave={async (payload) => {
+            const spRes = await apiFetch<{ vehicle: Vehicle }>(`/api/vehicles/${safeParkingVehicle.id}/safe-parking`, {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            });
+            setData((prev) =>
+              prev ? { ...prev, vehicles: prev.vehicles.map((x) => (x.id === spRes.vehicle.id ? spRes.vehicle : x)) } : prev
+            );
+            showToast(
+              `Safe Parking ${spRes.vehicle.safeParking.enabled ? 'ARMED ON' : 'OFF'}${
+                spRes.vehicle.safeParking.scheduleEnabled
+                  ? ` (Schedule ${spRes.vehicle.safeParking.start}–${spRes.vehicle.safeParking.end} IST)`
+                  : ''
+              } for ${spRes.vehicle.regNumber}`
+            );
+          }}
+        />
+      )}
+
       {editVehicle && (
         <EditVehicleModal
           vehicle={editVehicle}
@@ -1451,16 +1828,31 @@ export default function VandeTrackApp() {
               body: JSON.stringify(patch),
             });
             setData((prev) =>
-              prev ? { ...prev, vehicles: prev.vehicles.map((v) => (v.id === id ? updated : v)) } : prev
+              prev
+                ? {
+                    ...prev,
+                    vehicles: prev.vehicles.map((v) => (v.id === id ? updated : v)),
+                    documents: prev.documents.map((d) => (d.vehicleId === id ? { ...d, regNumber: updated.regNumber } : d)),
+                    expenses: (prev.expenses || []).map((e) => (e.vehicleId === id ? { ...e, regNumber: updated.regNumber } : e)),
+                  }
+                : prev
             );
             showToast(`Updated ${updated.regNumber}`);
           }}
           onDelete={async (id) => {
             await apiFetch(`/api/vehicles/${id}`, { method: 'DELETE' });
             setData((prev) =>
-              prev ? { ...prev, vehicles: prev.vehicles.filter((v) => v.id !== id) } : prev
+              prev
+                ? {
+                    ...prev,
+                    vehicles: prev.vehicles.filter((v) => v.id !== id),
+                    documents: prev.documents.filter((d) => d.vehicleId !== id),
+                    drivers: prev.drivers.map((d) => (d.assignedVehicleId === id ? { ...d, assignedVehicleId: undefined } : d)),
+                  }
+                : prev
             );
             setSelectedVehicleId((cur) => (cur === id ? null : cur));
+            setPlaybackVehicle((cur) => (cur?.id === id ? null : cur));
             showToast('Vehicle deleted');
           }}
         />
@@ -1505,60 +1897,50 @@ export default function VandeTrackApp() {
       {showAddVehicle && (
         <AddVehicleModal
           tenants={data.tenants}
-          callerAuthorities={authUser?.authorities || []}
+          unregisteredDevices={data.unregisteredDevices || []}
+          canCreateTenant={Boolean(
+            authUser?.authorities?.some((a) =>
+              a === 'ALL_AUTHORITIES' || a === 'COIN_BANKING_AUTHORITY' || a === 'SUPPORT_BILLING_AUTHORITY'
+            )
+          )}
           onClose={() => setShowAddVehicle(false)}
           showToast={showToast}
+          onDeviceRegistered={(imei) => {
+            setData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    unregisteredDevices: (prev.unregisteredDevices || []).filter((d) => d.imei !== imei),
+                  }
+                : prev
+            );
+          }}
           onVehicleCreated={(v) => {
-            setData((prev) =>
-              prev && !prev.vehicles.some((x) => x.id === v.id)
-                ? { ...prev, vehicles: [v, ...prev.vehicles] }
-                : prev
-            );
-          }}
-          onTenantCreated={(t) => {
-            setData((prev) =>
-              prev && !prev.tenants.some((x) => x.id === t.id)
-                ? { ...prev, tenants: [...prev.tenants, t] }
-                : prev
-            );
-          }}
-          onInvoiceCreated={(inv) => {
-            setData((prev) => (prev ? { ...prev, invoices: [inv, ...prev.invoices] } : prev));
-          }}
-          onSubmit={async (payload) => {
-            const v = await apiFetch<Vehicle>('/api/vehicles', {
-              method: 'POST',
-              body: JSON.stringify(payload),
+            setData((prev) => {
+              if (!prev || prev.vehicles.some((x) => x.id === v.id)) return prev;
+              const nextVehicles = [v, ...prev.vehicles];
+              return {
+                ...prev,
+                vehicles: nextVehicles,
+                tenants: recomputeTenantVehicleCounts(prev.tenants, nextVehicles),
+                unregisteredDevices: (prev.unregisteredDevices || []).filter((d) => d.imei !== v.imei),
+              };
             });
+          }}
+          onTenantCreated={({ tenant: t, user: u, roles: nextRoles }) => {
             setData((prev) =>
-              prev && !prev.vehicles.some((x) => x.id === v.id)
-                ? { ...prev, vehicles: [v, ...prev.vehicles] }
+              prev
+                ? {
+                    ...prev,
+                    tenants: prev.tenants.some((x) => x.id === t.id) ? prev.tenants : [...prev.tenants, t],
+                    users:
+                      u && !(prev.users || []).some((x) => x.id === u.id)
+                        ? [...(prev.users || []), u]
+                        : prev.users,
+                    roles: nextRoles || prev.roles,
+                  }
                 : prev
             );
-            showToast(`Registered ${v.regNumber} (${v.protocol})`);
-          }}
-          onBulkImport={async (rows) => {
-            const res = await apiFetch<{
-              importedCount: number;
-              errorCount: number;
-              imported: Vehicle[];
-              errors?: { row: number; imei?: string; regNumber?: string; error: string }[];
-            }>('/api/vehicles/bulk-import', { method: 'POST', body: JSON.stringify({ vehicles: rows }) });
-            if (res.imported.length > 0) {
-              setData((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      vehicles: [
-                        ...res.imported.filter((nv) => !prev.vehicles.some((x) => x.id === nv.id)),
-                        ...prev.vehicles,
-                      ],
-                    }
-                  : prev
-              );
-              showToast(`Bulk imported ${res.importedCount} vehicles`);
-            }
-            return { importedCount: res.importedCount, errorCount: res.errorCount, errors: res.errors };
           }}
         />
       )}

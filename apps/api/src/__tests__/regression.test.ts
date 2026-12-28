@@ -670,9 +670,21 @@ test('Phase 3: Postgres SQL builder, Razorpay HMAC, VAHAN/SARATHI, analytics, we
   const nearest = findNearestDistanceOnRoute(route, { lat: 26.91, lng: 75.8 });
   assert.ok(nearest > 1000 && nearest < 1300);
 
-  // 7. Corridor overspeed alert + critical wallet/prefs guard
+  // 7. Corridor overspeed alert + GPS jitter hysteresis + defaultCooldownSec + honest IN_APP fallback
   const { evaluateAlertRulesForVehicle, resetAlertStateForTests } = await import('../services/alerts.js');
   resetAlertStateForTests();
+  const jitterV = {
+    ...state.vehicles[0],
+    telemetry: { ...state.vehicles[0].telemetry, speedKmph: 82 },
+  };
+  const jitterAlerts = evaluateAlertRulesForVehicle(jitterV, [], ['NH-48 Corridor'], {
+    tenant: { ...state.tenants[0], alertWalletInr: 100 },
+    alertPreferences: { ...state.alertPreferences, defaultCooldownSec: 180 },
+    corridorSpeedLimitKmph: 80,
+    corridorName: 'NH-48 Corridor',
+  });
+  assert.equal(jitterAlerts.length, 0, '82 km/h in 80 km/h corridor should stay within +3 km/h GPS jitter tolerance');
+
   const sampleV = {
     ...state.vehicles[0],
     telemetry: { ...state.vehicles[0].telemetry, speedKmph: 105 },
@@ -680,7 +692,14 @@ test('Phase 3: Postgres SQL builder, Razorpay HMAC, VAHAN/SARATHI, analytics, we
   const zeroWalletTenant = { ...state.tenants[0], alertWalletInr: 0 };
   const corrAlerts = evaluateAlertRulesForVehicle(sampleV, [], ['NH-48 Corridor'], {
     tenant: zeroWalletTenant,
-    alertPreferences: { ...state.alertPreferences, smsEnabled: true, whatsappEnabled: true },
+    alertPreferences: {
+      ...state.alertPreferences,
+      pushEnabled: false,
+      soundEnabled: false,
+      smsEnabled: true,
+      whatsappEnabled: true,
+      defaultCooldownSec: 180,
+    },
     corridorSpeedLimitKmph: 80,
     corridorName: 'NH-48 Corridor',
   });
@@ -688,6 +707,15 @@ test('Phase 3: Postgres SQL builder, Razorpay HMAC, VAHAN/SARATHI, analytics, we
   assert.equal(corrAlerts[0].type, 'Corridor Overspeed');
   assert.equal(corrAlerts[0].channels.includes('SMS'), false);
   assert.equal(corrAlerts[0].channels.includes('WHATSAPP'), false);
+  assert.deepEqual(corrAlerts[0].channels, ['IN_APP']);
+
+  const immediateDup = evaluateAlertRulesForVehicle(sampleV, [], ['NH-48 Corridor'], {
+    tenant: zeroWalletTenant,
+    alertPreferences: { ...state.alertPreferences, defaultCooldownSec: 180 },
+    corridorSpeedLimitKmph: 80,
+    corridorName: 'NH-48 Corridor',
+  });
+  assert.equal(immediateDup.length, 0, 'Corridor Overspeed must respect defaultCooldownSec (no immediate spam)');
 
   // 8. Scheduled report runner triggers once per IST date match
   const { runWatchdogPass } = await import('../services/scheduler.js');
@@ -818,4 +846,1735 @@ test('Phase 3: Postgres SQL builder, Razorpay HMAC, VAHAN/SARATHI, analytics, we
   assert.equal(hist.stopsCount, 1);
   assert.equal(hist.fuelFillL, 20);
   assert.equal(hist.fuelTheftL, 5);
+});
+
+test('RBAC Roles: live user counts, custom role CRUD, immediate live authority sync, and lockout guards', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { hashSecret, signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminUser = state.users[0];
+  const adminToken = signJwt(adminUser);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  const tempUserId = `usr-rbac-test-${Date.now()}`;
+  let createdRoleId = '';
+
+  try {
+    // 1. GET /roles returns real computed userCount (zero fake 310/42 dummy counts!)
+    const r0 = await fetch(`${base}/roles`, { headers: authH });
+    assert.equal(r0.status, 200);
+    const j0 = (await r0.json()) as {
+      roles: { id: string; userCount: number; isSystem?: boolean }[];
+      authorityCatalog: { code: string; enforcedOnApi: boolean }[];
+    };
+    const adminRole = j0.roles.find((x) => x.id === 'role-admin');
+    const personalRole = j0.roles.find((x) => x.id === 'role-personal');
+    assert.ok(adminRole && adminRole.userCount >= 1);
+    assert.ok(personalRole && personalRole.userCount === state.users.filter((u) => u.roleId === 'role-personal').length);
+    assert.ok(j0.authorityCatalog.length >= 25);
+
+    // 2. Reject ALL_AUTHORITIES on non-ADMIN role & unknown authority code
+    const badScope = await fetch(`${base}/roles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ name: 'Sneaky User', scope: 'USER', authorities: ['ALL_AUTHORITIES'] }),
+    });
+    assert.equal(badScope.status, 400);
+
+    const badAuth = await fetch(`${base}/roles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ name: 'Bad Auth Role', scope: 'USER', authorities: ['FAKE_AUTHORITY_XYZ'] }),
+    });
+    assert.equal(badAuth.status, 400);
+
+    // 3. Create a valid custom role
+    const createRes = await fetch(`${base}/roles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        name: `Regional Ops ${Date.now()}`,
+        scope: 'TRANSPORTER',
+        description: 'Regional billing & theme supervisor',
+        authorities: ['CLIENT_THEME_CHANGE_AUTHORITY', 'AIS140_CERT_AUTHORITY'],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdRole = (await createRes.json()) as { id: string; name: string; authorities: string[] };
+    createdRoleId = createdRole.id;
+
+    // 4. Duplicate role name rejected (409)
+    const dupRes = await fetch(`${base}/roles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        name: createdRole.name,
+        scope: 'TRANSPORTER',
+        authorities: ['AIS140_CERT_AUTHORITY'],
+      }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // 5. System role deletion blocked (409) & Super Admin ALL_AUTHORITIES removal blocked (400)
+    const delSys = await fetch(`${base}/roles/role-admin`, { method: 'DELETE', headers: authH });
+    assert.equal(delSys.status, 409);
+    const stripAdmin = await fetch(`${base}/roles/role-admin`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ authorities: ['COIN_BANKING_AUTHORITY'] }),
+    });
+    assert.equal(stripAdmin.status, 400);
+
+    // 6. Last Super Admin demotion blocked (409)
+    const onlyOneAdmin = state.users.filter((u) => u.roleId === 'role-admin' || u.authorities.includes('ALL_AUTHORITIES')).length === 1;
+    if (onlyOneAdmin) {
+      const demoteSelf = await fetch(`${base}/users/${adminUser.id}/role`, {
+        method: 'PATCH',
+        headers: authH,
+        body: JSON.stringify({ roleId: createdRoleId }),
+      });
+      assert.equal(demoteSelf.status, 409);
+    }
+
+    // 7. Assign a test user to the custom role and verify LIVE authority revocation on existing JWT!
+    const tempUser = {
+      id: tempUserId,
+      tenantId: adminUser.tenantId,
+      email: `rbac-${Date.now()}@vandetrack.com`,
+      name: 'RBAC Test Operator',
+      roleId: 'role-fleet',
+      authorities: ['USER_VEHICLE_LOCK_AUTHORITY'],
+      passwordHash: hashSecret('TestPass123!'),
+      safetyPinHash: hashSecret('1234'),
+      createdAt: new Date().toISOString(),
+    };
+    state.users.push(tempUser);
+    const tempJwt = signJwt(tempUser); // Old JWT before assignment!
+
+    const assignRes = await fetch(`${base}/users/${tempUserId}/role`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ roleId: createdRoleId }),
+    });
+    assert.equal(assignRes.status, 200);
+
+    // Cannot delete custom role while user is assigned (409)
+    const delInUse = await fetch(`${base}/roles/${createdRoleId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delInUse.status, 409);
+
+    // Verify existing JWT immediately gets SUPPORT_BILLING_AUTHORITY when added to role, then loses it when removed!
+    const preflightBefore = await fetch(`${base}/ops/preflight`, {
+      headers: { Authorization: `Bearer ${tempJwt}` },
+    });
+    assert.equal(preflightBefore.status, 403);
+
+    const grantRes = await fetch(`${base}/roles/${createdRoleId}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ authorities: ['CLIENT_THEME_CHANGE_AUTHORITY', 'SUPPORT_BILLING_AUTHORITY'] }),
+    });
+    assert.equal(grantRes.status, 200);
+    const preflightAfterGrant = await fetch(`${base}/ops/preflight`, {
+      headers: { Authorization: `Bearer ${tempJwt}` },
+    });
+    assert.equal(preflightAfterGrant.status, 200);
+
+    const revokeRes = await fetch(`${base}/roles/${createdRoleId}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ authorities: ['AIS140_CERT_AUTHORITY'] }),
+    });
+    assert.equal(revokeRes.status, 200);
+    const preflightAfterRevoke = await fetch(`${base}/ops/preflight`, {
+      headers: { Authorization: `Bearer ${tempJwt}` },
+    });
+    assert.equal(preflightAfterRevoke.status, 403);
+
+    // Reassign test user back to role-fleet & delete custom role cleanly
+    const reassignRes = await fetch(`${base}/users/${tempUserId}/role`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ roleId: 'role-fleet' }),
+    });
+    assert.equal(reassignRes.status, 200);
+
+    const delOk = await fetch(`${base}/roles/${createdRoleId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delOk.status, 200);
+    createdRoleId = '';
+  } finally {
+    state.users = state.users.filter((u) => u.id !== tempUserId);
+    if (createdRoleId) {
+      state.roles = state.roles.filter((r) => r.id !== createdRoleId);
+    }
+    server.close();
+  }
+});
+
+test('Multi-tier Resellers & Dealers: live vehicle reconciliation, cycle guard, suspend guard, and safe CRUD', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  let createdTenantId = '';
+  try {
+    // 1. Live direct vehicle counts sum exactly to total real vehicles (zero stale 16/8/5 counts!)
+    const listRes = await fetch(`${base}/tenants`, { headers: authH });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as {
+      tenants: { id: string; vehicleCount: number; totalHierarchyVehicles: number; subTenantCount: number }[];
+    };
+    const sumDirect = listJson.tenants.reduce((s, t) => s + t.vehicleCount, 0);
+    assert.equal(sumDirect, state.vehicles.length);
+    const rootTenant = listJson.tenants.find((t) => t.id === 't-root');
+    assert.ok(rootTenant && rootTenant.totalHierarchyVehicles === state.vehicles.length);
+
+    // 2. Root tenant cannot be suspended or deleted
+    const suspRoot = await fetch(`${base}/tenants/t-root`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ status: 'SUSPENDED' }),
+    });
+    assert.equal(suspRoot.status, 400);
+    const delRoot = await fetch(`${base}/tenants/t-root`, { method: 'DELETE', headers: authH });
+    assert.equal(delRoot.status, 409);
+
+    // 3. Cannot delete a tenant with children or vehicles
+    const delParent = await fetch(`${base}/tenants/t-res-west`, { method: 'DELETE', headers: authH });
+    assert.equal(delParent.status, 409);
+
+    // 4. Hierarchy cycle detection blocks placing t-res-west under its own child t-cli-1
+    const cycleRes = await fetch(`${base}/tenants/t-res-west`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ parentId: 't-cli-1' }),
+    });
+    assert.equal(cycleRes.status, 400);
+
+    // 5. Create a new Dealer under t-res-west, verify role-dealer & phone normalization, edit & delete cleanly
+    const uniq = Date.now();
+    const createRes = await fetch(`${base}/tenants`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        companyName: `Test Fleet Partner ${uniq}`,
+        type: 'DEALER',
+        parentId: 't-res-west',
+        username: `partner${uniq}`,
+        password: 'StrongPassword123!',
+        contactName: 'Amit Jain',
+        phone: '9876543210',
+        email: `partner${uniq}@vandetrack.com`,
+        city: 'Pune',
+        state: 'Maharashtra',
+        gstin: '27AABCP1234F1Z5',
+        subscriptionStartDate: '2026-12-26',
+        subscriptionDueDate: '2027-12-26',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as {
+      tenant: { id: string; parentId: string; phone: string; vehicleCount: number };
+      user: { roleId: string };
+    };
+    createdTenantId = created.tenant.id;
+    assert.equal(created.tenant.parentId, 't-res-west');
+    assert.equal(created.tenant.phone, '+91-98765-43210');
+    assert.equal(created.tenant.vehicleCount, 0);
+    assert.equal(created.user.roleId, 'role-dealer');
+
+    // Update & suspend
+    const updRes = await fetch(`${base}/tenants/${createdTenantId}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ status: 'SUSPENDED', dataRestrictionDays: 120 }),
+    });
+    assert.equal(updRes.status, 200);
+    const updJson = (await updRes.json()) as { tenant: { status: string; dataRestrictionDays: number } };
+    assert.equal(updJson.tenant.status, 'SUSPENDED');
+    assert.equal(updJson.tenant.dataRestrictionDays, 120);
+
+    // Delete empty leaf tenant cleanly
+    const delOk = await fetch(`${base}/tenants/${createdTenantId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delOk.status, 200);
+    createdTenantId = '';
+  } finally {
+    if (createdTenantId) {
+      state.tenants = state.tenants.filter((t) => t.id !== createdTenantId);
+      state.users = state.users.filter((u) => u.tenantId !== createdTenantId);
+    }
+    server.close();
+  }
+});
+
+test('Coins & GST Billing: suspended transfer guard, paise GST math, status/mode consistency, and PAID audit lock', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { hashSecret, signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  const prevStatus = state.tenants.find((t) => t.id === 't-cli-school')?.status;
+  let createdInvId = '';
+  const noBillUserId = `usr-nobill-${Date.now()}`;
+  try {
+    // 1. Coin transfer to SUSPENDED tenant rejected (409)
+    const school = state.tenants.find((t) => t.id === 't-cli-school');
+    if (school) {
+      school.status = 'SUSPENDED';
+      const suspTx = await fetch(`${base}/coins/transfer`, {
+        method: 'POST',
+        headers: authH,
+        body: JSON.stringify({ toTenantId: 't-cli-school', amount: 5, note: 'Should fail' }),
+      });
+      assert.equal(suspTx.status, 409);
+      school.status = prevStatus || 'ACTIVE';
+    }
+
+    // 2. Non-billing user blocked from creating GST invoices (403)
+    const lowUser = {
+      id: noBillUserId,
+      tenantId: 't-root',
+      email: `nobill-${Date.now()}@vandetrack.com`,
+      name: 'No Billing User',
+      roleId: 'role-personal',
+      authorities: ['USER_VEHICLE_LOCK_AUTHORITY'],
+      passwordHash: hashSecret('Pass12345!'),
+      safetyPinHash: hashSecret('1234'),
+      createdAt: new Date().toISOString(),
+    };
+    state.users.push(lowUser);
+    const lowToken = signJwt(lowUser);
+    const forbiddenInv = await fetch(`${base}/invoices`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${lowToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tenantName: 'Test Co', targetRef: 'Test', subtotalInr: 1000, gstPct: 18 }),
+    });
+    assert.equal(forbiddenInv.status, 403);
+
+    // 3. Reject contradictory PAID + PENDING paymentMode (400)
+    const badMode = await fetch(`${base}/invoices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        tenantName: 'Surya Highway Logistics',
+        targetRef: 'Annual Plan',
+        subtotalInr: 1250,
+        gstPct: 5,
+        status: 'PAID',
+        paymentMode: 'PENDING',
+      }),
+    });
+    assert.equal(badMode.status, 400);
+
+    // 4. Create valid invoice with exact 2-decimal paise GST (1250 * 5% = 62.5, total = 1312.5)
+    const okInvRes = await fetch(`${base}/invoices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        tenantId: 't-cli-1',
+        tenantName: 'Surya Highway Logistics',
+        targetRef: 'GPS Renewal 5% Slab',
+        subtotalInr: 1250,
+        gstPct: 5,
+        gstMode: 'IGST',
+        buyerGstin: '08AADCS4321P1Z1',
+        status: 'PAID',
+        paymentMode: 'NEFT',
+      }),
+    });
+    assert.equal(okInvRes.status, 201);
+    const inv = (await okInvRes.json()) as {
+      id: string;
+      gstInr: number;
+      totalInr: number;
+      gstMode: string;
+      buyerGstin: string;
+      status: string;
+      paymentMode: string;
+    };
+    createdInvId = inv.id;
+    assert.equal(inv.gstInr, 62.5);
+    assert.equal(inv.totalInr, 1312.5);
+    assert.equal(inv.gstMode, 'IGST');
+    assert.equal(inv.buyerGstin, '08AADCS4321P1Z1');
+
+    // 5. Deleting a PAID invoice is blocked (409) for GST audit compliance
+    const delPaid = await fetch(`${base}/invoices/${createdInvId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delPaid.status, 409);
+
+    // 6. Marking PENDING clears paymentMode to PENDING, then deleting unpaid draft succeeds (200)
+    const markUnpaid = await fetch(`${base}/invoices/${createdInvId}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ status: 'PENDING' }),
+    });
+    assert.equal(markUnpaid.status, 200);
+    const unpaidJson = (await markUnpaid.json()) as { status: string; paymentMode: string };
+    assert.equal(unpaidJson.status, 'PENDING');
+    assert.equal(unpaidJson.paymentMode, 'PENDING');
+
+    const delDraft = await fetch(`${base}/invoices/${createdInvId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delDraft.status, 200);
+    createdInvId = '';
+  } finally {
+    const school = state.tenants.find((t) => t.id === 't-cli-school');
+    if (school && prevStatus) school.status = prevStatus;
+    state.users = state.users.filter((u) => u.id !== noBillUserId);
+    if (createdInvId) state.invoices = state.invoices.filter((i) => i.id !== createdInvId);
+    server.close();
+  }
+});
+
+test('Dealer Hub Operations: JobSheet phone normalization, AIS-140 cert delete, Enquiry phone normalization & English seed', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { createSeedState } = await import('../store/seed.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  let jobId = '';
+  let certId = '';
+  let enqId = '';
+  try {
+    // 1. Seeded announcement is clean English (no Hinglish!)
+    const freshSeed = createSeedState();
+    assert.equal(freshSeed.announcements.some((a) => /karne wale|milega/i.test(a.body)), false);
+
+    // 2. JobSheet normalizes 10-digit Indian phone & persists scheduledAt
+    const jobRes = await fetch(`${base}/jobsheets`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        vehicleReg: 'RJ14 VT 1001',
+        jobType: 'NEW_INSTALLATION',
+        technicianName: 'Arjun Verma',
+        technicianPhone: '9876543210',
+        city: 'Jaipur',
+        scheduledAt: '2026-12-28',
+      }),
+    });
+    assert.equal(jobRes.status, 201);
+    const job = (await jobRes.json()) as { id: string; technicianPhone: string; scheduledAt: string };
+    jobId = job.id;
+    assert.equal(job.technicianPhone, '+91-98765-43210');
+    assert.equal(job.scheduledAt, '2026-12-28');
+
+    const delJob = await fetch(`${base}/jobsheets/${jobId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delJob.status, 200);
+    jobId = '';
+
+    // 3. AIS-140 Fitment Certificate issue & DELETE
+    const certRes = await fetch(`${base}/fitment-certs`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        vehicleReg: 'RJ14 VT 1001',
+        rtoCode: 'RJ-14',
+        imei: '860000000001001',
+        sosCount: 2,
+        hasNavic: true,
+        panNumber: 'ABCDE1234F',
+        aadhaarLast4: '4321',
+      }),
+    });
+    assert.equal(certRes.status, 201);
+    const cert = (await certRes.json()) as { id: string; panNumber: string; aadhaarLast4: string };
+    certId = cert.id;
+    assert.equal(cert.panNumber, 'ABCDE1234F');
+    assert.equal(cert.aadhaarLast4, '4321');
+
+    const delCert = await fetch(`${base}/fitment-certs/${certId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delCert.status, 200);
+    certId = '';
+
+    // 4. Enquiry normalizes Indian phone
+    const enqRes = await fetch(`${base}/enquiries`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        leadName: 'Deepak Nair',
+        company: 'Kochi Fleet',
+        phone: '9876501234',
+        city: 'Kochi',
+        vehicleCount: 25,
+      }),
+    });
+    assert.equal(enqRes.status, 201);
+    const enq = (await enqRes.json()) as { id: string; phone: string };
+    enqId = enq.id;
+    assert.equal(enq.phone, '+91-98765-01234');
+
+    const delEnq = await fetch(`${base}/enquiries/${enqId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delEnq.status, 200);
+    enqId = '';
+  } finally {
+    if (jobId) state.jobSheets = state.jobSheets.filter((j) => j.id !== jobId);
+    if (certId) state.fitmentCertificates = state.fitmentCertificates.filter((c) => c.id !== certId);
+    if (enqId) state.enquiries = state.enquiries.filter((e) => e.id !== enqId);
+    server.close();
+  }
+});
+
+test('GeoFences & POI Studio: live occupancy, Null Island guards, speedLimit clear, POI visits IST rollover & Driver R.A.G. automation', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const { ingestTelemetry, resetPipelineCountersForTests } = await import('../services/telemetryPipeline.js');
+  const { resetAlertStateForTests } = await import('../services/alerts.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  let gfId = '';
+  let poiId = '';
+  const targetVeh = state.vehicles[0];
+  const origVehSnap = JSON.parse(JSON.stringify(targetVeh));
+  const assignedDriver = state.drivers.find(
+    (d) => (targetVeh.driverId && d.id === targetVeh.driverId) || d.assignedVehicleId === targetVeh.id
+  );
+  const origDriverSnap = assignedDriver ? JSON.parse(JSON.stringify(assignedDriver)) : null;
+  const origPoiVisits = state.pois.map((p) => ({ id: p.id, visitsToday: p.visitsToday }));
+  const origAlertsLen = state.alerts.length;
+
+  try {
+    // 1. Null Island (0,0) rejected on POST /geofences and POST /pois
+    const badGf = await fetch(`${base}/geofences`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ name: 'Zero Zone', shape: 'CIRCLE', center: { lat: 0, lng: 0 }, radiusM: 500 }),
+    });
+    assert.equal(badGf.status, 400);
+
+    const badPoi = await fetch(`${base}/pois`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ name: 'Zero POI', category: 'WAREHOUSE', lat: 0, lng: 0, toleranceM: 100 }),
+    });
+    assert.equal(badPoi.status, 400);
+
+    // 2. Create geofence centered directly on targetVeh -> live insideVehicleCount >= 1
+    const createGf = await fetch(`${base}/geofences`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        name: 'Test Live Occupancy Zone',
+        category: 'STAY_IN',
+        shape: 'CIRCLE',
+        center: { lat: targetVeh.telemetry.lat, lng: targetVeh.telemetry.lng },
+        radiusM: 1500,
+        toleranceM: 100,
+        speedLimitKmph: 55,
+      }),
+    });
+    assert.equal(createGf.status, 201);
+    const gf = (await createGf.json()) as {
+      id: string;
+      speedLimitKmph?: number;
+      insideVehicleCount: number;
+      insideVehicleRegs: string[];
+    };
+    gfId = gf.id;
+    assert.equal(gf.speedLimitKmph, 55);
+    assert.ok(gf.insideVehicleCount >= 1);
+    assert.ok(gf.insideVehicleRegs.includes(targetVeh.regNumber));
+
+    // 3. PATCH /geofences/:id rejects Null Island & clears speedLimitKmph via null
+    const patchBadGf = await fetch(`${base}/geofences/${gfId}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ center: { lat: 0, lng: 0 } }),
+    });
+    assert.equal(patchBadGf.status, 400);
+
+    const clearSpeed = await fetch(`${base}/geofences/${gfId}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ speedLimitKmph: null }),
+    });
+    assert.equal(clearSpeed.status, 200);
+    const clearedGf = (await clearSpeed.json()) as { speedLimitKmph?: number };
+    assert.equal(clearedGf.speedLimitKmph, undefined);
+
+    // 4. Bootstrap includes insideVehicleCount & insideVehicleRegs
+    const bootRes = await fetch(`${base}/bootstrap`, { headers: authH });
+    assert.equal(bootRes.status, 200);
+    const boot = (await bootRes.json()) as {
+      geofences: { id: string; insideVehicleCount?: number; insideVehicleRegs?: string[] }[];
+    };
+    const foundBootGf = boot.geofences.find((g) => g.id === gfId);
+    assert.ok(foundBootGf);
+    assert.ok((foundBootGf.insideVehicleCount ?? 0) >= 1);
+    assert.ok((foundBootGf.insideVehicleRegs || []).includes(targetVeh.regNumber));
+
+    // 5. Create POI + verify PATCH Null Island rejection
+    const poiLat = 26.8512;
+    const poiLng = 75.8112;
+    const createPoi = await fetch(`${base}/pois`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        name: 'Test Auto Visit Depot',
+        category: 'DEPOT',
+        lat: poiLat,
+        lng: poiLng,
+        toleranceM: 150,
+        address: 'Sitapura Test Hub',
+      }),
+    });
+    assert.equal(createPoi.status, 201);
+    const createdPoi = (await createPoi.json()) as { id: string; visitsToday: number };
+    poiId = createdPoi.id;
+    assert.equal(createdPoi.visitsToday, 0);
+
+    const patchBadPoi = await fetch(`${base}/pois/${poiId}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ lat: 0, lng: 0 }),
+    });
+    assert.equal(patchBadPoi.status, 400);
+
+    // 6. Telemetry outside -> inside POI increments visitsToday once; staying inside does not double count; next IST day resets to 0
+    resetPipelineCountersForTests();
+    resetAlertStateForTests();
+    const baseMs = Date.now() + 60_000;
+    const t0 = new Date(baseMs).toISOString();
+    const t1 = new Date(baseMs + 5_000).toISOString(); // +5s
+    const t2 = new Date(baseMs + 10_000).toISOString(); // +5s
+    const tNextDay = new Date(baseMs + 25 * 3600_000).toISOString(); // guaranteed next IST day
+
+    // First fix outside POI at 10 km/h
+    ingestTelemetry(io, {
+      imei: targetVeh.imei,
+      source: 'TEST',
+      lat: poiLat + 0.01,
+      lng: poiLng,
+      speedKmph: 10,
+      ignition: true,
+      recordedAt: t0,
+    });
+    const poiObj = state.pois.find((p) => p.id === poiId)!;
+    assert.equal(poiObj.visitsToday, 0);
+
+    // Second fix enters POI at 40 km/h (+30 km/h in 5s => rapidAccel!)
+    ingestTelemetry(io, {
+      imei: targetVeh.imei,
+      source: 'TEST',
+      lat: poiLat,
+      lng: poiLng,
+      speedKmph: 40,
+      ignition: true,
+      recordedAt: t1,
+    });
+    assert.equal(poiObj.visitsToday, 1);
+
+    // Third fix stays inside POI and brakes 40 -> 5 km/h in 5s (-35 km/h => harshBraking!)
+    ingestTelemetry(io, {
+      imei: targetVeh.imei,
+      source: 'TEST',
+      lat: poiLat + 0.0001,
+      lng: poiLng,
+      speedKmph: 5,
+      ignition: true,
+      recordedAt: t2,
+    });
+    assert.equal(poiObj.visitsToday, 1, 'Staying inside POI must not double-count visit');
+
+    if (assignedDriver && origDriverSnap) {
+      assert.equal(assignedDriver.rapidAccel, origDriverSnap.rapidAccel + 1);
+      assert.equal(assignedDriver.harshBraking, origDriverSnap.harshBraking + 1);
+      const expectedScore = Math.max(
+        0,
+        Math.min(
+          100,
+          100 - assignedDriver.harshBraking * 3 - assignedDriver.rapidAccel * 2 - assignedDriver.overspeedCount * 2
+        )
+      );
+      assert.equal(assignedDriver.ragScore, expectedScore);
+    }
+
+    // Next IST day resets visitsToday to 0
+    ingestTelemetry(io, {
+      imei: targetVeh.imei,
+      source: 'TEST',
+      lat: poiLat + 0.01,
+      lng: poiLng,
+      speedKmph: 15,
+      ignition: true,
+      recordedAt: tNextDay,
+    });
+    assert.equal(poiObj.visitsToday, 0, 'IST day rollover must reset poi.visitsToday to 0');
+
+    // Clean delete via API
+    assert.equal((await fetch(`${base}/geofences/${gfId}`, { method: 'DELETE', headers: authH })).status, 200);
+    gfId = '';
+    assert.equal((await fetch(`${base}/pois/${poiId}`, { method: 'DELETE', headers: authH })).status, 200);
+    poiId = '';
+  } finally {
+    if (gfId) state.geofences = state.geofences.filter((g) => g.id !== gfId);
+    if (poiId) state.pois = state.pois.filter((p) => p.id !== poiId);
+    Object.assign(targetVeh, origVehSnap);
+    if (assignedDriver && origDriverSnap) Object.assign(assignedDriver, origDriverSnap);
+    for (const snap of origPoiVisits) {
+      const p = state.pois.find((x) => x.id === snap.id);
+      if (p) p.visitsToday = snap.visitsToday;
+    }
+    state.alerts.splice(0, Math.max(0, state.alerts.length - origAlertsLen));
+    resetPipelineCountersForTests();
+    server.close();
+  }
+});
+
+test('Map View APIs: IST playback date alignment & tenant-isolated ping relative labels', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  const targetVeh = state.vehicles[0];
+  const origHistory = [...targetVeh.playbackHistory];
+  const origRel = targetVeh.telemetry.geofenceRelative;
+  const privateGfId = 'gf-priv-other-tenant-test';
+
+  try {
+    // 1. Add a point at 2026-12-26T20:00:00.000Z (= 2026-12-27 01:30:00 IST)
+    const istOvernightPt = {
+      ...targetVeh.telemetry,
+      recordedAt: '2026-12-26T20:00:00.000Z',
+      speedKmph: 52,
+    };
+    targetVeh.playbackHistory = [istOvernightPt];
+
+    const pbIstNext = await (
+      await fetch(`${base}/vehicles/${targetVeh.id}/playback?date=2026-12-27`, { headers: authH })
+    ).json() as { matchCount: number };
+    assert.equal(pbIstNext.matchCount, 1, '01:30 IST point must match 2026-12-27 IST date');
+
+    const pbUtcPrev = await (
+      await fetch(`${base}/vehicles/${targetVeh.id}/playback?date=2026-12-26`, { headers: authH })
+    ).json() as { matchCount: number };
+    assert.equal(pbUtcPrev.matchCount, 0, '01:30 IST point must NOT leak onto 2026-12-26 UTC date');
+
+    // 2. Private geofence belonging to another tenant must NOT leak in /ping geofenceRelative
+    state.geofences.unshift({
+      id: privateGfId,
+      tenantId: 't-other-secret-tenant',
+      code: 'SECRET-01',
+      name: 'TOP_SECRET_OTHER_TENANT_YARD',
+      groupName: 'Private',
+      category: 'AREA',
+      shape: 'CIRCLE',
+      center: { lat: targetVeh.telemetry.lat, lng: targetVeh.telemetry.lng },
+      radiusM: 5000,
+      points: [],
+      toleranceM: 100,
+      transitTimeDays: 1,
+      isPublic: false,
+      color: '#dc2626',
+      badge: 'TS',
+      address: 'Secret Yard',
+      assignedVehicleCount: 0,
+    });
+    const pingRes = await fetch(`${base}/vehicles/${targetVeh.id}/ping`, { method: 'POST', headers: authH });
+    assert.equal(pingRes.status, 200);
+    const pingData = (await pingRes.json()) as { vehicle: { telemetry: { geofenceRelative?: string } } };
+    assert.equal(
+      (pingData.vehicle.telemetry.geofenceRelative || '').includes('TOP_SECRET_OTHER_TENANT_YARD'),
+      false,
+      'Private geofence of another tenant must never leak into ping label'
+    );
+  } finally {
+    targetVeh.playbackHistory = origHistory;
+    targetVeh.telemetry.geofenceRelative = origRel;
+    state.geofences = state.geofences.filter((g) => g.id !== privateGfId);
+    server.close();
+  }
+});
+
+test('Vehicle Quick Actions (existing & newly added): Safe Parking schedule, Immobilizer fresh-fix interlock, Live Share unfixed HTML, Edit cascade & Delete cleanup', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  let createdVehId = '';
+  let createdDocId = '';
+  let createdToken = '';
+
+  try {
+    // 1. Create a brand-new vehicle awaiting its first GPS fix (like RJ14 VT 7701)
+    const createRes = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 QA 9901',
+        alias: 'QA Test Truck',
+        category: 'TRUCK',
+        imei: '869900112233445',
+        simNumber: '899199001122',
+        protocol: 'AIS140',
+        isAis140: true,
+        fuelCapacity: 250,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const veh = (await createRes.json()) as {
+      id: string;
+      regNumber: string;
+      telemetry: { lat: number; lng: number; fuelCapacity: number };
+    };
+    createdVehId = veh.id;
+    assert.equal(veh.telemetry.lat, 0);
+    assert.equal(veh.telemetry.lng, 0);
+    assert.equal(veh.telemetry.fuelCapacity, 250);
+
+    // 2. Safe Parking supports instant ON + nightly schedule persistence
+    const spRes = await fetch(`${base}/vehicles/${createdVehId}/safe-parking`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ enabled: true, scheduleEnabled: true, start: '21:30', end: '06:15' }),
+    });
+    assert.equal(spRes.status, 200);
+    const spData = (await spRes.json()) as {
+      vehicle: { safeParking: { enabled: boolean; scheduleEnabled: boolean; start: string; end: string } };
+    };
+    assert.equal(spData.vehicle.safeParking.enabled, true);
+    assert.equal(spData.vehicle.safeParking.scheduleEnabled, true);
+    assert.equal(spData.vehicle.safeParking.start, '21:30');
+    assert.equal(spData.vehicle.safeParking.end, '06:15');
+
+    // 3. Immobilizer LOCK blocks unfixed (0,0) vehicle with 409 safety interlock!
+    const immUnfixed = await fetch(`${base}/vehicles/${createdVehId}/immobilize`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ action: 'LOCK', otp: '1234' }),
+    });
+    assert.equal(immUnfixed.status, 409);
+    const immUnfixedBody = (await immUnfixed.json()) as { error: string };
+    assert.match(immUnfixedBody.error, /no valid GPS lock/i);
+
+    // 4. Immobilizer LOCK also blocks stale (>120s) stationary fix with 409 safety interlock!
+    const liveObj = state.vehicles.find((x) => x.id === createdVehId)!;
+    liveObj.telemetry.lat = 26.9124;
+    liveObj.telemetry.lng = 75.7873;
+    liveObj.telemetry.speedKmph = 0;
+    liveObj.lastFixAt = new Date(Date.now() - 300_000).toISOString();
+    const immStale = await fetch(`${base}/vehicles/${createdVehId}/immobilize`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ action: 'LOCK', otp: '1234' }),
+    });
+    assert.equal(immStale.status, 409);
+    const immStaleBody = (await immStale.json()) as { error: string };
+    assert.match(immStaleBody.error, />120s/);
+
+    // Reset back to unfixed (0,0) to verify Live Share HTML handles pending GPS gracefully + auto-polls
+    liveObj.telemetry.lat = 0;
+    liveObj.telemetry.lng = 0;
+    const shareRes = await fetch(`${base}/vehicles/${createdVehId}/share-link`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ hours: 6 }),
+    });
+    assert.equal(shareRes.status, 201);
+    const shareData = (await shareRes.json()) as { token: string };
+    createdToken = shareData.token;
+    const htmlRes = await fetch(`${base}/public/share/${createdToken}`, { headers: { Accept: 'text/html' } });
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('Awaiting first GPS fix'), 'Unfixed share page must warn awaiting first GPS fix');
+    assert.ok(html.includes('setInterval'), 'Share page must auto-poll live coordinates');
+    assert.ok(html.includes('IST'), 'Share page expiry must display in IST');
+
+    // 5. Add a Document reminder for the new vehicle, then rename regNumber + update fuelCapacity/odometer -> cascades!
+    const docRes = await fetch(`${base}/documents`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        vehicleId: createdVehId,
+        docType: 'INSURANCE',
+        docNumber: 'POL-QA-9901',
+        issueDate: '2026-01-01',
+        expiryDate: '2027-01-01',
+      }),
+    });
+    assert.equal(docRes.status, 201);
+    createdDocId = ((await docRes.json()) as { id: string }).id;
+
+    const patchRes = await fetch(`${base}/vehicles/${createdVehId}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 QA 9902',
+        odometerKm: 12345.6,
+        fuelCapacity: 320,
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as {
+      regNumber: string;
+      odometerKm: number;
+      telemetry: { fuelCapacity: number };
+    };
+    assert.equal(patched.regNumber, 'RJ14 QA 9902');
+    assert.equal(patched.odometerKm, 12345.6);
+    assert.equal(patched.telemetry.fuelCapacity, 320);
+    const docAfterRename = state.documents.find((d) => d.id === createdDocId);
+    assert.equal(docAfterRename?.regNumber, 'RJ14 QA 9902');
+
+    // 6. Deleting the vehicle cascades cleanup of its documents and active share links
+    const delRes = await fetch(`${base}/vehicles/${createdVehId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delRes.status, 200);
+    createdVehId = '';
+    assert.equal(state.documents.some((d) => d.id === createdDocId), false);
+    createdDocId = '';
+    assert.equal(state.shareLinks.some((l) => l.token === createdToken), false);
+    createdToken = '';
+  } finally {
+    if (createdVehId) state.vehicles = state.vehicles.filter((v) => v.id !== createdVehId);
+    if (createdDocId) state.documents = state.documents.filter((d) => d.id !== createdDocId);
+    if (createdToken) state.shareLinks = state.shareLinks.filter((l) => l.token !== createdToken);
+    server.close();
+  }
+});
+
+test('Independent Device Stock API: create stock device, duplicate checks, auto-pair ASSIGNED on vehicle add, delete guard & release on vehicle delete', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  let devId = '';
+  let vehId = '';
+  const testImei = '869988776655443';
+  const testSim = '899188776655';
+
+  try {
+    // 1. Add standalone device into stock
+    const createDev = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: testImei,
+        protocol: 'AIS140',
+        simNumber: testSim,
+        simProvider: 'Airtel IoT',
+        sosCount: 2,
+      }),
+    });
+    assert.equal(createDev.status, 201);
+    const dev = (await createDev.json()) as { id: string; status: string; imei: string };
+    devId = dev.id;
+    assert.equal(dev.status, 'STOCK');
+    assert.equal(dev.imei, testImei);
+
+    // 2. Duplicate IMEI rejected (409)
+    const dupDev = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ imei: testImei, protocol: 'AIS140', simNumber: '899188776699' }),
+    });
+    assert.equal(dupDev.status, 409);
+
+    // 3. GET /api/devices?status=STOCK lists the new stock device
+    const listStock = (await (await fetch(`${base}/devices?status=STOCK`, { headers: authH })).json()) as {
+      devices: { id: string }[];
+    };
+    assert.ok(listStock.devices.some((d) => d.id === devId));
+
+    // 4. Registering a vehicle with that IMEI marks stock device ASSIGNED
+    const createVeh = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 ST 4433',
+        alias: 'Stock Paired Truck',
+        category: 'TRUCK',
+        imei: testImei,
+        simNumber: testSim,
+        protocol: 'AIS140',
+      }),
+    });
+    assert.equal(createVeh.status, 201);
+    vehId = ((await createVeh.json()) as { id: string }).id;
+
+    const assignedObj = state.devices.find((d) => d.id === devId);
+    assert.equal(assignedObj?.status, 'ASSIGNED');
+    assert.equal(assignedObj?.assignedVehicleId, vehId);
+
+    // 5. Deleting an ASSIGNED device is blocked (409)
+    const delAssigned = await fetch(`${base}/devices/${devId}`, { method: 'DELETE', headers: authH });
+    assert.equal(delAssigned.status, 409);
+
+    // 6. Deleting the vehicle releases the device back to STOCK, allowing clean deletion
+    assert.equal((await fetch(`${base}/vehicles/${vehId}`, { method: 'DELETE', headers: authH })).status, 200);
+    vehId = '';
+    assert.equal(state.devices.find((d) => d.id === devId)?.status, 'STOCK');
+
+    assert.equal((await fetch(`${base}/devices/${devId}`, { method: 'DELETE', headers: authH })).status, 200);
+    devId = '';
+  } finally {
+    if (vehId) state.vehicles = state.vehicles.filter((v) => v.id !== vehId);
+    if (devId) state.devices = state.devices.filter((d) => d.id !== devId);
+    server.close();
+  }
+});
+
+test('Add Transporter guards: punctuation username block, extendDate < dueDate block, role-matched dealer authorities & unique domain slugs', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  const createdTenantIds: string[] = [];
+  const createdUserIds: string[] = [];
+
+  try {
+    // 1. Punctuation-only username rejected (400)
+    const badUser = await fetch(`${base}/tenants`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        username: '___',
+        password: 'Password123',
+        companyName: 'Bad User Co',
+        subscriptionStartDate: '2026-12-28',
+        subscriptionDueDate: '2027-12-28',
+      }),
+    });
+    assert.equal(badUser.status, 400);
+
+    // 2. subscriptionExtendDate < subscriptionDueDate rejected (400)
+    const badExt = await fetch(`${base}/tenants`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        username: 'qa_ext_check',
+        password: 'Password123',
+        companyName: 'Ext Check Co',
+        subscriptionStartDate: '2026-12-28',
+        subscriptionDueDate: '2027-12-28',
+        subscriptionExtendDate: '2027-06-01',
+      }),
+    });
+    assert.equal(badExt.status, 400);
+
+    // 3. Creating a DEALER without explicit authorities inherits role-dealer authorities (never ALL_AUTHORITIES)
+    const d1Res = await fetch(`${base}/tenants`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        username: 'qa_dom1',
+        password: 'Password123',
+        companyName: 'QA Dealer One',
+        type: 'DEALER',
+        subscriptionStartDate: '2026-12-28',
+        subscriptionDueDate: '2027-12-28',
+      }),
+    });
+    assert.equal(d1Res.status, 201);
+    const d1 = (await d1Res.json()) as {
+      tenant: { id: string; customDomain: string };
+      user: { id: string; roleId: string; authorities: string[] };
+    };
+    createdTenantIds.push(d1.tenant.id);
+    createdUserIds.push(d1.user.id);
+    assert.equal(d1.user.roleId, 'role-dealer');
+    assert.ok(d1.user.authorities.includes('COIN_BANKING_AUTHORITY'));
+    assert.equal(d1.user.authorities.includes('ALL_AUTHORITIES'), false);
+
+    // 4. Colliding username slug gets a guaranteed unique customDomain
+    const d2Res = await fetch(`${base}/tenants`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        username: 'qa*dom1',
+        password: 'Password123',
+        companyName: 'QA Dealer Two',
+        type: 'CLIENT',
+        subscriptionStartDate: '2026-12-28',
+        subscriptionDueDate: '2027-12-28',
+      }),
+    });
+    assert.equal(d2Res.status, 201);
+    const d2 = (await d2Res.json()) as { tenant: { id: string; customDomain: string }; user: { id: string } };
+    createdTenantIds.push(d2.tenant.id);
+    createdUserIds.push(d2.user.id);
+    assert.notEqual(d2.tenant.customDomain, d1.tenant.customDomain);
+  } finally {
+    state.tenants = state.tenants.filter((t) => !createdTenantIds.includes(t.id));
+    state.users = state.users.filter((u) => !createdUserIds.includes(u.id));
+    server.close();
+  }
+});
+
+test('Add Device guards: protocol/NavIC coherence, provider APN, ICCID/VTS validation, suspended tenant block, PATCH & cross-tenant hijack prevention', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  const createdDevIds: string[] = [];
+  const createdTenantIds: string[] = [];
+  const createdUserIds: string[] = [];
+  const createdVehIds: string[] = [];
+
+  try {
+    // 1. All-zero IMEI rejected (400)
+    const zeroImei = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ imei: '000000000000000', protocol: 'AIS140', simNumber: '899199001122' }),
+    });
+    assert.equal(zeroImei.status, 400);
+
+    // 2. GT06 with AIS-140/NavIC enabled rejected (400)
+    const badProto = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233445',
+        protocol: 'GT06',
+        isAis140: true,
+        hasNavic: true,
+        simNumber: '899199001123',
+      }),
+    });
+    assert.equal(badProto.status, 400);
+
+    // 3. Invalid short ICCID & space-containing APN rejected (400)
+    const badIccid = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233446',
+        protocol: 'AIS140',
+        iccid: '12345',
+        simNumber: '899199001124',
+      }),
+    });
+    assert.equal(badIccid.status, 400);
+
+    const badApn = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233446',
+        protocol: 'AIS140',
+        simApn: 'bad apn value',
+        simNumber: '899199001124',
+      }),
+    });
+    assert.equal(badApn.status, 400);
+
+    // 4. AIS-140 with sosCount=0 rejected (400), while GT06 with sosCount=0 & Jio default APN succeeds (201)
+    const aisZeroSos = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233447',
+        protocol: 'AIS140',
+        sosCount: 0,
+        simNumber: '899199001125',
+      }),
+    });
+    assert.equal(aisZeroSos.status, 400);
+
+    const gt06Ok = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233448',
+        protocol: 'GT06',
+        simProvider: 'Jio',
+        simNumber: '899199001126',
+        iccid: '89910000112233445566',
+        vtsNumber: 'VTS-QA-001',
+        sosCount: 0,
+      }),
+    });
+    assert.equal(gt06Ok.status, 201);
+    const gt06Dev = (await gt06Ok.json()) as {
+      id: string;
+      simApn: string;
+      sosCount: number;
+      isAis140: boolean;
+      hasNavic: boolean;
+    };
+    createdDevIds.push(gt06Dev.id);
+    assert.equal(gt06Dev.simApn, 'jionet');
+    assert.equal(gt06Dev.sosCount, 0);
+    assert.equal(gt06Dev.isAis140, false);
+    assert.equal(gt06Dev.hasNavic, false);
+
+    // 5. Duplicate ICCID & duplicate VTS rejected (409)
+    const dupIccid = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233449',
+        protocol: 'AIS140',
+        simNumber: '899199001127',
+        iccid: '89910000112233445566',
+      }),
+    });
+    assert.equal(dupIccid.status, 409);
+
+    const dupVts = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233450',
+        protocol: 'AIS140',
+        simNumber: '899199001128',
+        vtsNumber: 'vts-qa-001',
+      }),
+    });
+    assert.equal(dupVts.status, 409);
+
+    // 6. Vehicle registration cannot reuse a SIM belonging to a DIFFERENT stock device (409)
+    const simStealVeh = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 QA 8877',
+        category: 'TRUCK',
+        imei: '869900112233999',
+        simNumber: '899199001126',
+        protocol: 'GT06',
+      }),
+    });
+    assert.equal(simStealVeh.status, 409);
+
+    // 7. PATCH /api/devices/:id updates provider APN & rejects GT06+AIS140 contradiction
+    const patchBad = await fetch(`${base}/devices/${gt06Dev.id}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ isAis140: true }),
+    });
+    assert.equal(patchBad.status, 400);
+
+    const patchOk = await fetch(`${base}/devices/${gt06Dev.id}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ simProvider: 'BSNL', sosCount: 1 }),
+    });
+    assert.equal(patchOk.status, 200);
+    const patched = (await patchOk.json()) as { simApn: string; sosCount: number };
+    assert.equal(patched.simApn, 'bsnlnet');
+    assert.equal(patched.sosCount, 1);
+
+    // 8. Suspended tenant cannot receive new stock devices (409) & another tenant cannot hijack stock IMEI (403)
+    const suspRes = await fetch(`${base}/tenants`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        username: 'qa_susp_dev',
+        password: 'Password123',
+        companyName: 'QA Suspended Co',
+        type: 'CLIENT',
+        active: false,
+        subscriptionStartDate: '2026-12-28',
+        subscriptionDueDate: '2027-12-28',
+      }),
+    });
+    assert.equal(suspRes.status, 201);
+    const suspData = (await suspRes.json()) as { tenant: { id: string }; user: { id: string } };
+    createdTenantIds.push(suspData.tenant.id);
+    createdUserIds.push(suspData.user.id);
+
+    const devOnSusp = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        tenantId: suspData.tenant.id,
+        imei: '869900112233451',
+        protocol: 'AIS140',
+        simNumber: '899199001129',
+      }),
+    });
+    assert.equal(devOnSusp.status, 409);
+
+    // Cross-tenant stock hijack attempt by non-root user trying to claim root's stock IMEI
+    const otherUser = state.users.find((u) => u.id === suspData.user.id)!;
+    const otherToken = signJwt(otherUser);
+    const hijackRes = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${otherToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tenantId: suspData.tenant.id,
+        regNumber: 'RJ14 HJ 1234',
+        category: 'TRUCK',
+        imei: '869900112233448',
+        simNumber: '899199001126',
+        protocol: 'GT06',
+      }),
+    });
+    assert.equal(hijackRes.status, 403);
+
+    // 9. Secondary SIM: same-as-primary blocked (400), valid dual-SIM persisted with provider APN, cross-slot duplicate blocked (409), vehicle pairing inherits & PATCH clears cleanly
+    const sameSimRes = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233452',
+        protocol: 'AIS140',
+        simNumber: '899199001130',
+        secondarySimNumber: '899199001130',
+      }),
+    });
+    assert.equal(sameSimRes.status, 400);
+
+    const dualSimRes = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233453',
+        protocol: 'AIS140',
+        simNumber: '899199001131',
+        simProvider: 'Airtel IoT',
+        secondarySimNumber: '899199001132',
+        secondarySimProvider: 'BSNL',
+      }),
+    });
+    assert.equal(dualSimRes.status, 201);
+    const dualDev = (await dualSimRes.json()) as {
+      id: string;
+      secondarySimNumber?: string;
+      secondarySimProvider?: string;
+      secondarySimApn?: string;
+    };
+    createdDevIds.push(dualDev.id);
+    assert.equal(dualDev.secondarySimNumber, '899199001132');
+    assert.equal(dualDev.secondarySimProvider, 'BSNL');
+    assert.equal(dualDev.secondarySimApn, 'bsnlnet');
+
+    // Cross-slot collision: reusing secondary SIM as another device's primary SIM rejected (409)
+    const crossSlotRes = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869900112233454',
+        protocol: 'AIS140',
+        simNumber: '899199001132',
+      }),
+    });
+    assert.equal(crossSlotRes.status, 409);
+
+    // Pairing onto vehicle inherits secondary SIM automatically, and PATCH clearing syncs back to paired device
+    const pairVehRes = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 DS 2244',
+        category: 'TRUCK',
+        imei: '869900112233453',
+        simNumber: '899199001131',
+        protocol: 'AIS140',
+      }),
+    });
+    assert.equal(pairVehRes.status, 201);
+    const pairVeh = (await pairVehRes.json()) as {
+      id: string;
+      secondarySimNumber?: string;
+      secondarySimProvider?: string;
+      secondarySimApn?: string;
+    };
+    createdVehIds.push(pairVeh.id);
+    assert.equal(pairVeh.secondarySimNumber, '899199001132');
+    assert.equal(pairVeh.secondarySimProvider, 'BSNL');
+    assert.equal(pairVeh.secondarySimApn, 'bsnlnet');
+
+    const clearSecRes = await fetch(`${base}/vehicles/${pairVeh.id}`, {
+      method: 'PATCH',
+      headers: authH,
+      body: JSON.stringify({ secondarySimNumber: '' }),
+    });
+    assert.equal(clearSecRes.status, 200);
+    const clearedVeh = (await clearSecRes.json()) as { secondarySimNumber?: string };
+    assert.equal(clearedVeh.secondarySimNumber, undefined);
+    assert.equal(state.devices.find((d) => d.id === dualDev.id)?.secondarySimNumber, undefined);
+  } finally {
+    state.devices = state.devices.filter((d) => !createdDevIds.includes(d.id));
+    state.vehicles = state.vehicles.filter((v) => !createdVehIds.includes(v.id));
+    state.tenants = state.tenants.filter((t) => !createdTenantIds.includes(t.id));
+    state.users = state.users.filter((u) => !createdUserIds.includes(u.id));
+    server.close();
+  }
+});
+
+test('Add Vehicle guards: zero IMEI, partial/Null-Island coords, attributes validation, EV fuel=0, suspended/404 tenant, stock metadata inherit & per-vehicle overspeedLimitKmph math', async () => {
+  const { createApiRouter } = await import('../routes/api.js');
+  const { state } = await import('../store/db.js');
+  const { signJwt } = await import('../middleware/auth.js');
+  const { ingestTelemetry } = await import('../services/telemetryPipeline.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(express.json());
+  const { io } = makeMockIo();
+  app.use('/api', createApiRouter(io));
+
+  const server = app.listen(0);
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}/api`;
+  const adminToken = signJwt(state.users[0]);
+  const authH = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  const createdDevIds: string[] = [];
+  const createdVehIds: string[] = [];
+  const createdTenantIds: string[] = [];
+  const createdUserIds: string[] = [];
+
+  try {
+    // 1. All-zero IMEI, partial lat-only, and Null Island (0,0) rejected (400)
+    const zeroImei = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ regNumber: 'RJ14 VA 1001', imei: '000000000000000', simNumber: '899155000001' }),
+    });
+    assert.equal(zeroImei.status, 400);
+
+    const partialCoord = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({ regNumber: 'RJ14 VA 1002', imei: '869955000000001', simNumber: '899155000002', lat: 26.9 }),
+    });
+    assert.equal(partialCoord.status, 400);
+
+    const nullIsland = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 VA 1003',
+        imei: '869955000000002',
+        simNumber: '899155000003',
+        lat: 0,
+        lng: 0,
+      }),
+    });
+    assert.equal(nullIsland.status, 400);
+
+    // 2. Nonexistent tenant -> 404; suspended tenant -> 409
+    const missingTenant = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        tenantId: 't-does-not-exist',
+        regNumber: 'RJ14 VA 1004',
+        imei: '869955000000003',
+        simNumber: '899155000004',
+      }),
+    });
+    assert.equal(missingTenant.status, 404);
+
+    const suspTenantRes = await fetch(`${base}/tenants`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        username: 'qa_susp_veh',
+        password: 'Password123',
+        companyName: 'QA Susp Veh Co',
+        active: false,
+        subscriptionStartDate: '2026-12-28',
+        subscriptionDueDate: '2027-12-28',
+      }),
+    });
+    assert.equal(suspTenantRes.status, 201);
+    const suspData = (await suspTenantRes.json()) as { tenant: { id: string }; user: { id: string } };
+    createdTenantIds.push(suspData.tenant.id);
+    createdUserIds.push(suspData.user.id);
+
+    const suspVeh = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        tenantId: suspData.tenant.id,
+        regNumber: 'RJ14 VA 1005',
+        imei: '869955000000004',
+        simNumber: '899155000005',
+      }),
+    });
+    assert.equal(suspVeh.status, 409);
+
+    // 3. Invalid protocol/NavIC combo, bad RTO, out-of-range overspeed limit, invalid APN rejected (400)
+    assert.equal(
+      (
+        await fetch(`${base}/vehicles`, {
+          method: 'POST',
+          headers: authH,
+          body: JSON.stringify({
+            regNumber: 'RJ14 VA 1006',
+            imei: '869955000000005',
+            simNumber: '899155000006',
+            protocol: 'GT06',
+            isAis140: true,
+          }),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/vehicles`, {
+          method: 'POST',
+          headers: authH,
+          body: JSON.stringify({
+            regNumber: 'RJ14 VA 1006',
+            imei: '869955000000005',
+            simNumber: '899155000006',
+            simApn: 'bad apn',
+          }),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/vehicles`, {
+          method: 'POST',
+          headers: authH,
+          body: JSON.stringify({
+            regNumber: 'RJ14 VA 1006',
+            imei: '869955000000005',
+            simNumber: '899155000006',
+            attributes: { rtoCode: 'INVALID' },
+          }),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/vehicles`, {
+          method: 'POST',
+          headers: authH,
+          body: JSON.stringify({
+            regNumber: 'RJ14 VA 1006',
+            imei: '869955000000005',
+            simNumber: '899155000006',
+            attributes: { overspeedLimitKmph: '500' },
+          }),
+        })
+      ).status,
+      400
+    );
+
+    // 4. EV forces fuelCapacity = 0 server-side; AIS-140 respects explicit hasNavic=false
+    const evRes = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 EV 3344',
+        category: 'EV',
+        imei: '869955000000006',
+        simNumber: '899155000007',
+        simProvider: 'Vi',
+        protocol: 'AIS140',
+        isAis140: true,
+        hasNavic: false,
+        fuelCapacity: 120,
+        attributes: { rtoCode: 'rj14', overspeedLimitKmph: '55' },
+      }),
+    });
+    assert.equal(evRes.status, 201);
+    const ev = (await evRes.json()) as {
+      id: string;
+      simApn: string;
+      hasNavic: boolean;
+      telemetry: { fuelCapacity: number };
+      attributes?: Record<string, string>;
+    };
+    createdVehIds.push(ev.id);
+    assert.equal(ev.telemetry.fuelCapacity, 0);
+    assert.equal(ev.simApn, 'www');
+    assert.equal(ev.hasNavic, false);
+    assert.equal(ev.attributes?.rtoCode, 'RJ-14');
+    assert.equal(ev.attributes?.overspeedLimitKmph, '55');
+
+    // 5. Stock pairing inherits VTS, ICCID, model, SOS count & duplicates on another vehicle are rejected (409)
+    const devRes = await fetch(`${base}/devices`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        imei: '869955000000007',
+        protocol: 'AIS140',
+        deviceModel: 'VandeTrack VT-140 Pro (NavIC)',
+        vtsNumber: 'VTS-PAIR-77',
+        iccid: '89910000998877665544',
+        simNumber: '899155000008',
+        sosCount: 3,
+      }),
+    });
+    assert.equal(devRes.status, 201);
+    const stockDev = (await devRes.json()) as { id: string };
+    createdDevIds.push(stockDev.id);
+
+    const pairedRes = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 PR 7788',
+        category: 'SCHOOL_BUS',
+        imei: '869955000000007',
+        simNumber: '899155000008',
+        attributes: { overspeedLimitKmph: '40' },
+      }),
+    });
+    assert.equal(pairedRes.status, 201);
+    const pairedVeh = (await pairedRes.json()) as {
+      id: string;
+      protocol: string;
+      deviceModel: string;
+      vtsNumber?: string;
+      attributes?: Record<string, string>;
+      overspeedKm: number;
+    };
+    createdVehIds.push(pairedVeh.id);
+    assert.equal(pairedVeh.protocol, 'AIS140');
+    assert.equal(pairedVeh.deviceModel, 'VandeTrack VT-140 Pro (NavIC)');
+    assert.equal(pairedVeh.vtsNumber, 'VTS-PAIR-77');
+    assert.equal(pairedVeh.attributes?.iccid, '89910000998877665544');
+    assert.equal(pairedVeh.attributes?.sosCount, '3');
+
+    // Duplicate VTS on a different vehicle rejected (409)
+    const dupVtsVeh = await fetch(`${base}/vehicles`, {
+      method: 'POST',
+      headers: authH,
+      body: JSON.stringify({
+        regNumber: 'RJ14 PR 7799',
+        imei: '869955000000008',
+        simNumber: '899155000009',
+        vtsNumber: 'vts-pair-77',
+      }),
+    });
+    assert.equal(dupVtsVeh.status, 409);
+
+    // 6. Per-vehicle overspeedLimitKmph (40 km/h) drives overspeedKm KPI on telemetry packets!
+    const t0 = new Date(Date.now() - 20_000).toISOString();
+    const t1 = new Date(Date.now() - 10_000).toISOString();
+    ingestTelemetry(io, {
+      imei: '869955000000007',
+      protocol: 'AIS140',
+      source: 'HARDWARE',
+      lat: 26.9124,
+      lng: 75.7873,
+      speedKmph: 55,
+      ignition: true,
+      recordedAt: t0,
+    });
+    const r2 = ingestTelemetry(io, {
+      imei: '869955000000007',
+      protocol: 'AIS140',
+      source: 'HARDWARE',
+      lat: 26.9138,
+      lng: 75.7873,
+      speedKmph: 55,
+      ignition: true,
+      recordedAt: t1,
+    });
+    assert.equal(r2.accepted, true);
+    assert.ok((r2.vehicle?.overspeedKm ?? 0) > 0, 'Expected overspeedKm > 0 for 55 km/h vs 40 km/h vehicle limit');
+  } finally {
+    state.vehicles = state.vehicles.filter((v) => !createdVehIds.includes(v.id));
+    state.devices = state.devices.filter((d) => !createdDevIds.includes(d.id));
+    state.tenants = state.tenants.filter((t) => !createdTenantIds.includes(t.id));
+    state.users = state.users.filter((u) => !createdUserIds.includes(u.id));
+    server.close();
+  }
 });

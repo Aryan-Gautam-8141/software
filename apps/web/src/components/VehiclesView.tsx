@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import {
   Activity,
   Bike,
@@ -24,7 +24,6 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import type { LangKey, UserMode, Vehicle } from '@/lib/types';
 import { DICT } from '@/lib/i18n';
 import { formatAgo, formatMinutes, statusBgClass, statusColor } from '@/lib/format';
@@ -68,6 +67,55 @@ function pctLabel(count: number, total: number): string {
   return `${Math.round((count / total) * 100)}%`;
 }
 
+function pctDecimal(count: number, total: number): string {
+  if (total <= 0) return '0%';
+  const val = (count / total) * 100;
+  return Number.isInteger(val) ? `${val}%` : `${val.toFixed(1)}%`;
+}
+
+function describeDonutArc(
+  cx: number,
+  cy: number,
+  outerR: number,
+  innerR: number,
+  startDeg: number,
+  endDeg: number
+): string {
+  const sweep = endDeg - startDeg;
+  if (sweep <= 0.1) return '';
+  const rad = (deg: number) => ((deg - 90) * Math.PI) / 180;
+  const x1 = cx + outerR * Math.cos(rad(startDeg));
+  const y1 = cy + outerR * Math.sin(rad(startDeg));
+  const x2 = cx + outerR * Math.cos(rad(endDeg));
+  const y2 = cy + outerR * Math.sin(rad(endDeg));
+  const x3 = cx + innerR * Math.cos(rad(endDeg));
+  const y3 = cy + innerR * Math.sin(rad(endDeg));
+  const x4 = cx + innerR * Math.cos(rad(startDeg));
+  const y4 = cy + innerR * Math.sin(rad(startDeg));
+  const largeArc = sweep > 180 ? 1 : 0;
+  return [
+    `M ${x1.toFixed(3)} ${y1.toFixed(3)}`,
+    `A ${outerR} ${outerR} 0 ${largeArc} 1 ${x2.toFixed(3)} ${y2.toFixed(3)}`,
+    `L ${x3.toFixed(3)} ${y3.toFixed(3)}`,
+    `A ${innerR} ${innerR} 0 ${largeArc} 0 ${x4.toFixed(3)} ${y4.toFixed(3)}`,
+    'Z',
+  ].join(' ');
+}
+
+interface DonutSlice {
+  key: string;
+  name: string;
+  value: number;
+  color: string;
+  gradStart: string;
+  gradEnd: string;
+  glow: string;
+  pct: string;
+  startDeg: number;
+  endDeg: number;
+  rawSweep: number;
+}
+
 export default function VehiclesView({
   vehicles,
   lang,
@@ -82,6 +130,8 @@ export default function VehiclesView({
   const [groupFilter, setGroupFilter] = useState('ALL');
   const [sortKey, setSortKey] = useState<SortKey>('DEFAULT');
   const [showDonut, setShowDonut] = useState(true);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const gradPrefix = useId().replace(/:/g, '');
 
   const groups = useMemo(() => {
     const s = new Set(vehicles.map((v) => v.groupName));
@@ -134,14 +184,97 @@ export default function VehiclesView({
 
   const hasActiveFilters = query.trim() !== '' || statusFilter !== 'ALL' || groupFilter !== 'ALL' || sortKey !== 'DEFAULT';
 
-  const donutData = [
-    { name: 'Moving', value: counts.MOVING, color: '#0e7a3d' },
-    { name: 'Idle', value: counts.IDLE, color: '#f2790d' },
-    { name: 'Parked', value: counts.PARKED, color: '#1976d2' },
-    { name: 'No Data', value: counts.NO_DATA, color: '#dc2626' },
-    { name: 'Expired', value: counts.EXPIRED, color: '#64748b' },
-    { name: 'Disabled', value: counts.DISABLED, color: '#94a3b8' },
-  ].filter((d) => d.value > 0);
+  const donutRaw = useMemo(
+    () =>
+      [
+        {
+          key: 'MOVING',
+          name: 'Moving',
+          value: counts.MOVING,
+          color: '#0e7a3d',
+          gradStart: '#22c55e',
+          gradEnd: '#0a5c2e',
+          glow: 'rgba(14, 122, 61, 0.32)',
+        },
+        {
+          key: 'IDLE',
+          name: 'Idle',
+          value: counts.IDLE,
+          color: '#f2790d',
+          gradStart: '#fb923c',
+          gradEnd: '#c25708',
+          glow: 'rgba(242, 121, 13, 0.32)',
+        },
+        {
+          key: 'PARKED',
+          name: 'Parked',
+          value: counts.PARKED,
+          color: '#1976d2',
+          gradStart: '#60a5fa',
+          gradEnd: '#1558a0',
+          glow: 'rgba(25, 118, 210, 0.30)',
+        },
+        {
+          key: 'NO_DATA',
+          name: 'No Data',
+          value: counts.NO_DATA,
+          color: '#dc2626',
+          gradStart: '#f87171',
+          gradEnd: '#b91c1c',
+          glow: 'rgba(220, 38, 38, 0.30)',
+        },
+        {
+          key: 'EXPIRED',
+          name: 'Expired',
+          value: counts.EXPIRED,
+          color: '#64748b',
+          gradStart: '#94a3b8',
+          gradEnd: '#475569',
+          glow: 'rgba(100, 116, 139, 0.28)',
+        },
+        {
+          key: 'DISABLED',
+          name: 'Disabled',
+          value: counts.DISABLED,
+          color: '#94a3b8',
+          gradStart: '#cbd5e1',
+          gradEnd: '#64748b',
+          glow: 'rgba(148, 163, 184, 0.26)',
+        },
+      ].filter((d) => d.value > 0),
+    [counts]
+  );
+
+  const donutSlices: DonutSlice[] = useMemo(() => {
+    const total = donutRaw.reduce((sum, d) => sum + d.value, 0);
+    if (total <= 0) return [];
+    let cursor = 0;
+    return donutRaw.map((d) => {
+      const rawSweep = (d.value / total) * 360;
+      const startDeg = cursor;
+      const endDeg = cursor + rawSweep;
+      cursor = endDeg;
+      return {
+        ...d,
+        pct: pctDecimal(d.value, total),
+        startDeg,
+        endDeg,
+        rawSweep,
+      };
+    });
+  }, [donutRaw]);
+
+  const activeFleetCount = counts.MOVING + counts.IDLE + counts.PARKED;
+  const donutFocusKey =
+    hoveredKey ?? (statusFilter !== 'ALL' ? statusFilter : null);
+  const focusedSlice =
+    donutFocusKey && donutFocusKey !== 'AIS140'
+      ? donutSlices.find((s) => s.key === donutFocusKey) ?? null
+      : null;
+  const isAisFocused = donutFocusKey === 'AIS140';
+  const aisRatio = counts.ALL > 0 ? Math.min(1, counts.AIS140 / counts.ALL) : 0;
+  const aisRingRadius = 83;
+  const aisRingCirc = 2 * Math.PI * aisRingRadius;
 
   const tabs = [
     { key: 'ALL', label: t.all, count: counts.ALL, dot: '#0f172a' },
@@ -156,63 +289,94 @@ export default function VehiclesView({
     ...(mode === 'BUSINESS' ? [{ key: 'AIS140', label: 'AIS-140', count: counts.AIS140, dot: '#d9660a' }] : []),
   ];
 
-  const kpiCards = [
+  const statusKpiCards = [
     {
       key: 'MOVING',
       label: 'Moving Now',
+      sublabel: 'In transit',
       value: counts.MOVING,
+      pctNum: counts.ALL > 0 ? (counts.MOVING / counts.ALL) * 100 : 0,
       pct: pctLabel(counts.MOVING, counts.ALL),
       icon: Activity,
-      cardClass: 'border-emerald-200/80 bg-emerald-50/70 hover:border-emerald-400 dark:border-emerald-900/60 dark:bg-emerald-950/25',
-      ringClass: 'ring-2 ring-vt-green',
-      iconClass: 'bg-vt-green text-white',
+      barColor: '#0e7a3d',
+      cardClass:
+        'border-emerald-200/80 bg-gradient-to-br from-emerald-50/85 via-white to-emerald-50/40 hover:border-emerald-400 dark:border-emerald-900/60 dark:from-emerald-950/35 dark:via-vt-card dark:to-emerald-950/15',
+      ringClass: 'ring-2 ring-vt-green border-vt-green',
+      hoverRingClass: 'shadow-md ring-1 ring-emerald-400/70',
+      iconClass: 'bg-gradient-to-br from-emerald-500 to-emerald-700 text-white',
       numClass: 'text-vt-green',
+      pillClass: 'text-emerald-700 bg-emerald-100/80 dark:bg-emerald-950/60 dark:text-emerald-300',
     },
     {
       key: 'IDLE',
       label: 'Idle / Engine ON',
+      sublabel: 'Standing live',
       value: counts.IDLE,
+      pctNum: counts.ALL > 0 ? (counts.IDLE / counts.ALL) * 100 : 0,
       pct: pctLabel(counts.IDLE, counts.ALL),
       icon: Clock,
-      cardClass: 'border-amber-200/80 bg-amber-50/70 hover:border-amber-400 dark:border-amber-900/60 dark:bg-amber-950/25',
-      ringClass: 'ring-2 ring-vt-orange',
-      iconClass: 'bg-vt-orange text-white',
+      barColor: '#f2790d',
+      cardClass:
+        'border-amber-200/80 bg-gradient-to-br from-amber-50/80 via-white to-amber-50/30 hover:border-amber-400 dark:border-amber-900/60 dark:from-amber-950/30 dark:via-vt-card dark:to-amber-950/10',
+      ringClass: 'ring-2 ring-vt-orange border-vt-orange',
+      hoverRingClass: 'shadow-md ring-1 ring-amber-400/70',
+      iconClass: 'bg-gradient-to-br from-amber-400 to-orange-600 text-white',
       numClass: 'text-vt-orange',
+      pillClass: 'text-amber-700 bg-amber-100/80 dark:bg-amber-950/60 dark:text-amber-300',
     },
     {
       key: 'PARKED',
       label: 'Parked Safe',
+      sublabel: 'Ignition OFF',
       value: counts.PARKED,
+      pctNum: counts.ALL > 0 ? (counts.PARKED / counts.ALL) * 100 : 0,
       pct: pctLabel(counts.PARKED, counts.ALL),
       icon: ParkingSquare,
-      cardClass: 'border-blue-200/80 bg-blue-50/70 hover:border-blue-400 dark:border-blue-900/60 dark:bg-blue-950/25',
-      ringClass: 'ring-2 ring-[#1976d2]',
-      iconClass: 'bg-[#1976d2] text-white',
+      barColor: '#1976d2',
+      cardClass:
+        'border-blue-200/80 bg-gradient-to-br from-blue-50/80 via-white to-blue-50/30 hover:border-blue-400 dark:border-blue-900/60 dark:from-blue-950/30 dark:via-vt-card dark:to-blue-950/10',
+      ringClass: 'ring-2 ring-[#1976d2] border-[#1976d2]',
+      hoverRingClass: 'shadow-md ring-1 ring-blue-400/70',
+      iconClass: 'bg-gradient-to-br from-blue-500 to-blue-700 text-white',
       numClass: 'text-[#1976d2] dark:text-blue-400',
+      pillClass: 'text-blue-700 bg-blue-100/80 dark:bg-blue-950/60 dark:text-blue-300',
     },
     {
       key: 'NO_DATA',
       label: 'Offline / No Data',
+      sublabel: 'Check device',
       value: counts.NO_DATA,
+      pctNum: counts.ALL > 0 ? (counts.NO_DATA / counts.ALL) * 100 : 0,
       pct: pctLabel(counts.NO_DATA, counts.ALL),
       icon: WifiOff,
-      cardClass: 'border-red-200/80 bg-red-50/70 hover:border-red-400 dark:border-red-900/60 dark:bg-red-950/25',
-      ringClass: 'ring-2 ring-red-500',
-      iconClass: 'bg-red-600 text-white',
+      barColor: '#dc2626',
+      cardClass:
+        'border-red-200/80 bg-gradient-to-br from-red-50/80 via-white to-red-50/30 hover:border-red-400 dark:border-red-900/60 dark:from-red-950/30 dark:via-vt-card dark:to-red-950/10',
+      ringClass: 'ring-2 ring-red-500 border-red-500',
+      hoverRingClass: 'shadow-md ring-1 ring-red-400/70',
+      iconClass: 'bg-gradient-to-br from-red-500 to-red-700 text-white',
       numClass: 'text-red-600 dark:text-red-400',
-    },
-    {
-      key: 'AIS140',
-      label: 'AIS-140 / NavIC',
-      value: counts.AIS140,
-      pct: pctLabel(counts.AIS140, counts.ALL),
-      icon: ShieldCheck,
-      cardClass: 'border-orange-200/80 bg-orange-50/60 hover:border-orange-400 dark:border-orange-900/60 dark:bg-orange-950/25',
-      ringClass: 'ring-2 ring-vt-orange',
-      iconClass: 'bg-[#d9660a] text-white',
-      numClass: 'text-[#b45309] dark:text-amber-300',
+      pillClass: 'text-red-700 bg-red-100/80 dark:bg-red-950/60 dark:text-red-300',
     },
   ];
+
+  const aisCard = {
+    key: 'AIS140',
+    label: 'AIS-140 / NavIC',
+    sublabel: 'Compliance ready',
+    value: counts.AIS140,
+    pctNum: counts.ALL > 0 ? (counts.AIS140 / counts.ALL) * 100 : 0,
+    pct: pctLabel(counts.AIS140, counts.ALL),
+    icon: ShieldCheck,
+    barColor: '#d9660a',
+    cardClass:
+      'border-orange-200/85 bg-gradient-to-br from-orange-50/85 via-white to-amber-50/40 hover:border-orange-400 dark:border-orange-900/60 dark:from-orange-950/35 dark:via-vt-card dark:to-amber-950/15',
+    ringClass: 'ring-2 ring-vt-orange border-vt-orange',
+    hoverRingClass: 'shadow-md ring-1 ring-orange-400/70',
+    iconClass: 'bg-gradient-to-br from-orange-500 to-amber-700 text-white',
+    numClass: 'text-[#b45309] dark:text-amber-300',
+    pillClass: 'text-[#9a4600] bg-orange-100/90 dark:bg-orange-950/60 dark:text-orange-300',
+  };
 
   const resetAllFilters = () => {
     setQuery('');
@@ -223,74 +387,370 @@ export default function VehiclesView({
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-4 px-3 pb-24 pt-4 sm:px-5 md:pb-8">
-      {/* Executive Fleet Summary Card (Donut with centered total + 5 balanced semantic KPIs) */}
+      {/* Executive Fleet Summary Card (Interactive Gradient SVG Donut + Linked Status & Compliance KPIs) */}
       {showDonut && mode === 'BUSINESS' && (
-        <div className="vt-card grid grid-cols-1 items-center gap-5 p-4 sm:p-5 lg:grid-cols-[210px_1fr]">
-          <div className="relative mx-auto flex h-36 w-36 items-center justify-center">
-            {donutData.length === 0 ? (
-              <span className="text-xs font-semibold text-vt-muted">No vehicles</span>
-            ) : (
-              <>
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={donutData}
-                      dataKey="value"
-                      innerRadius={44}
-                      outerRadius={64}
-                      paddingAngle={2.5}
-                      stroke="none"
-                    >
-                      {donutData.map((entry) => (
-                        <Cell key={entry.name} fill={entry.color} />
-                      ))}
-                    </Pie>
-                    <Tooltip
-                      contentStyle={{
-                        borderRadius: '10px',
-                        border: '1px solid #e2ece5',
-                        fontSize: '12px',
-                        fontWeight: 600,
+        <div className="vt-card relative overflow-hidden p-4 sm:p-5">
+          {/* Subtle top ambient brand accent line */}
+          <div className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-vt-green via-emerald-400/60 to-vt-orange" />
+
+          <div className="grid grid-cols-1 items-center gap-5 lg:grid-cols-[240px_1fr]">
+            {/* Left: Precision Interactive SVG Donut + Complete Status Legend */}
+            <div className="flex flex-col items-center">
+              <div className="relative flex h-[176px] w-[176px] items-center justify-center">
+                <svg
+                  viewBox="0 0 184 184"
+                  className="h-full w-full select-none"
+                  role="img"
+                  aria-label={`Fleet status breakdown across ${counts.ALL} vehicles`}
+                  onMouseLeave={() => setHoveredKey(null)}
+                >
+                  <defs>
+                    {donutSlices.map((s) => (
+                      <linearGradient
+                        key={s.key}
+                        id={`${gradPrefix}-${s.key}`}
+                        x1="0%"
+                        y1="0%"
+                        x2="100%"
+                        y2="100%"
+                      >
+                        <stop offset="0%" stopColor={s.gradStart} />
+                        <stop offset="100%" stopColor={s.gradEnd} />
+                      </linearGradient>
+                    ))}
+                    <linearGradient id={`${gradPrefix}-ais`} x1="0%" y1="0%" x2="100%" y2="100%">
+                      <stop offset="0%" stopColor="#fb923c" />
+                      <stop offset="100%" stopColor="#d9660a" />
+                    </linearGradient>
+                  </defs>
+
+                  {/* Soft recessed outer track ring */}
+                  <circle
+                    cx="92"
+                    cy="92"
+                    r="64"
+                    fill="none"
+                    className="stroke-slate-200/70 dark:stroke-slate-800/80"
+                    strokeWidth="16"
+                  />
+
+                  {/* Subtle outer AIS-140 compliance progress halo (lights up on AIS-140 hover/filter) */}
+                  {counts.ALL > 0 && (
+                    <circle
+                      cx="92"
+                      cy="92"
+                      r={aisRingRadius}
+                      fill="none"
+                      stroke={`url(#${gradPrefix}-ais)`}
+                      strokeWidth={isAisFocused ? 4 : 2}
+                      strokeLinecap="round"
+                      strokeDasharray={`${(aisRingCirc * aisRatio).toFixed(2)} ${aisRingCirc.toFixed(2)}`}
+                      transform="rotate(-90 92 92)"
+                      style={{
+                        opacity: isAisFocused ? 0.95 : 0.25,
+                        transition: 'opacity 220ms ease, stroke-width 220ms ease, stroke-dasharray 380ms cubic-bezier(0.22, 1, 0.36, 1)',
                       }}
                     />
-                  </PieChart>
-                </ResponsiveContainer>
-                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-                  <span className="font-display text-2xl font-extrabold leading-none text-vt-ink">{counts.ALL}</span>
-                  <span className="mt-0.5 text-[9px] font-bold uppercase tracking-wider text-vt-muted">Fleet</span>
-                </div>
-              </>
-            )}
-          </div>
+                  )}
 
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
-            {kpiCards.map((k) => {
-              const Icon = k.icon;
-              const active = statusFilter === k.key;
-              return (
-                <button
-                  key={k.key}
-                  type="button"
-                  onClick={() => setStatusFilter(active ? 'ALL' : k.key)}
-                  className={`flex flex-col justify-between rounded-2xl border p-3.5 text-left transition hover:-translate-y-0.5 hover:shadow-sm ${k.cardClass} ${
-                    active ? k.ringClass : ''
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className={`inline-flex h-8 w-8 items-center justify-center rounded-xl shadow-sm ${k.iconClass}`}>
-                      <Icon className="h-4 w-4" />
-                    </span>
-                    <span className="rounded-full bg-white/75 px-2 py-0.5 text-[10px] font-extrabold text-slate-600 dark:bg-black/30 dark:text-slate-300">
-                      {k.pct}
-                    </span>
-                  </div>
-                  <div className="mt-3">
-                    <div className={`font-display text-2xl font-extrabold leading-none ${k.numClass}`}>{k.value}</div>
-                    <div className="mt-1 text-[11px] font-semibold text-vt-muted">{k.label}</div>
-                  </div>
-                </button>
-              );
-            })}
+                  {/* Status Slices */}
+                  {donutSlices.length === 1 ? (
+                    (() => {
+                      const s = donutSlices[0];
+                      const active = hoveredKey === s.key || statusFilter === s.key;
+                      return (
+                        <circle
+                          cx="92"
+                          cy="92"
+                          r="64"
+                          fill="none"
+                          stroke={`url(#${gradPrefix}-${s.key})`}
+                          strokeWidth={active ? 20 : 16}
+                          className="cursor-pointer outline-none"
+                          style={{
+                            transition: 'stroke-width 200ms cubic-bezier(0.22, 1, 0.36, 1)',
+                            filter: active ? `drop-shadow(0 2px 8px ${s.glow})` : undefined,
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`${s.name}: ${s.value} (${s.pct})`}
+                          onMouseEnter={() => setHoveredKey(s.key)}
+                          onFocus={() => setHoveredKey(s.key)}
+                          onBlur={() => setHoveredKey(null)}
+                          onClick={() => setStatusFilter(statusFilter === s.key ? 'ALL' : s.key)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setStatusFilter(statusFilter === s.key ? 'ALL' : s.key);
+                            }
+                          }}
+                        />
+                      );
+                    })()
+                  ) : (
+                    donutSlices.map((s) => {
+                      const isActive = focusedSlice?.key === s.key;
+                      const isDimmed = focusedSlice !== null && !isActive;
+                      const gapDeg = Math.min(3.6, s.rawSweep * 0.32);
+                      const innerR = 56;
+                      const outerR = isActive ? 77 : 72;
+                      const strokeW = Math.min(2, Math.max(0, (s.rawSweep - 3) * 0.25));
+                      const d = describeDonutArc(
+                        92,
+                        92,
+                        outerR,
+                        innerR,
+                        s.startDeg + gapDeg / 2,
+                        s.endDeg - gapDeg / 2
+                      );
+                      return (
+                        <path
+                          key={s.key}
+                          d={d}
+                          fill={`url(#${gradPrefix}-${s.key})`}
+                          stroke={strokeW > 0 ? `url(#${gradPrefix}-${s.key})` : 'none'}
+                          strokeWidth={strokeW}
+                          strokeLinejoin="round"
+                          className="cursor-pointer outline-none"
+                          style={{
+                            opacity: isDimmed ? 0.32 : isAisFocused ? 0.55 : 1,
+                            filter: isActive ? `drop-shadow(0 3px 9px ${s.glow})` : undefined,
+                            transition: 'opacity 200ms ease, filter 200ms ease',
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`${s.name}: ${s.value} (${s.pct})`}
+                          onMouseEnter={() => setHoveredKey(s.key)}
+                          onFocus={() => setHoveredKey(s.key)}
+                          onBlur={() => setHoveredKey(null)}
+                          onClick={() => setStatusFilter(statusFilter === s.key ? 'ALL' : s.key)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setStatusFilter(statusFilter === s.key ? 'ALL' : s.key);
+                            }
+                          }}
+                        />
+                      );
+                    })
+                  )}
+                </svg>
+
+                {/* Elevated Inner Center Hub */}
+                <div className="pointer-events-none absolute inset-[38px] flex flex-col items-center justify-center rounded-full border border-vt-line bg-vt-card shadow-[inset_0_2px_10px_rgba(16,32,26,0.05)] transition-all duration-200">
+                  {focusedSlice ? (
+                    <>
+                      <span
+                        className="inline-flex items-center gap-1 text-[9px] font-extrabold uppercase tracking-wider"
+                        style={{ color: focusedSlice.color }}
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: focusedSlice.color }}
+                        />
+                        {focusedSlice.name}
+                      </span>
+                      <span
+                        className="mt-0.5 font-display text-[28px] font-extrabold leading-none tabular-nums"
+                        style={{ color: focusedSlice.color }}
+                      >
+                        {focusedSlice.value}
+                      </span>
+                      <span className="mt-1.5 rounded-full border border-vt-line bg-vt-surface2 px-2 py-0.5 text-[9.5px] font-extrabold tabular-nums text-vt-muted">
+                        {focusedSlice.pct}
+                      </span>
+                    </>
+                  ) : isAisFocused ? (
+                    <>
+                      <span className="inline-flex items-center gap-1 text-[9px] font-extrabold uppercase tracking-wider text-[#d9660a]">
+                        <ShieldCheck className="h-2.5 w-2.5" /> AIS-140
+                      </span>
+                      <span className="mt-0.5 font-display text-[28px] font-extrabold leading-none tabular-nums text-[#b45309] dark:text-amber-300">
+                        {counts.AIS140}
+                      </span>
+                      <span className="mt-1.5 rounded-full border border-orange-200/80 bg-orange-50 px-2 py-0.5 text-[9.5px] font-extrabold tabular-nums text-[#9a4600] dark:border-orange-800/60 dark:bg-orange-950/40 dark:text-orange-300">
+                        {pctDecimal(counts.AIS140, counts.ALL)}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1 text-[9px] font-extrabold uppercase tracking-[0.14em] text-vt-muted">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            counts.MOVING > 0 ? 'animate-pulse bg-vt-green' : 'bg-slate-400'
+                          }`}
+                        />
+                        Fleet
+                      </span>
+                      <span className="mt-0.5 font-display text-[30px] font-extrabold leading-none tabular-nums text-vt-ink">
+                        {counts.ALL}
+                      </span>
+                      <span className="mt-1 rounded-full bg-vt-greenSoft px-2 py-0.5 text-[9.5px] font-bold text-vt-green">
+                        {counts.ALL === 0
+                          ? 'Empty'
+                          : `${pctLabel(activeFleetCount, counts.ALL)} Active`}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Compact Clickable Slice Legend — ensures zero unexplained slices (e.g. Expired/Disabled) */}
+              {donutSlices.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center justify-center gap-0.5">
+                  {donutSlices.map((s) => {
+                    const active = statusFilter === s.key || hoveredKey === s.key;
+                    return (
+                      <button
+                        key={s.key}
+                        type="button"
+                        onMouseEnter={() => setHoveredKey(s.key)}
+                        onMouseLeave={() => setHoveredKey(null)}
+                        onClick={() => setStatusFilter(statusFilter === s.key ? 'ALL' : s.key)}
+                        className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-bold transition ${
+                          active
+                            ? 'border-slate-300 bg-vt-surface2 text-vt-ink shadow-sm dark:border-slate-600'
+                            : 'border-transparent text-vt-muted hover:border-vt-line hover:bg-vt-surface2 hover:text-vt-ink'
+                        }`}
+                      >
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{ backgroundColor: s.color }}
+                        />
+                        <span>{s.name}</span>
+                        <span className="font-display font-extrabold tabular-nums text-vt-ink">
+                          {s.value}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Right: 4 Mutually Exclusive Status Cards + Separated AIS-140 Compliance Card */}
+            <div className="flex flex-col gap-2.5 lg:flex-row lg:items-stretch lg:gap-4">
+              <div className="grid flex-1 grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {statusKpiCards.map((k) => {
+                  const Icon = k.icon;
+                  const active = statusFilter === k.key;
+                  const hovered = hoveredKey === k.key;
+                  const isZero = k.value === 0;
+                  return (
+                    <button
+                      key={k.key}
+                      type="button"
+                      aria-pressed={active}
+                      onMouseEnter={() => setHoveredKey(k.key)}
+                      onMouseLeave={() => setHoveredKey(null)}
+                      onFocus={() => setHoveredKey(k.key)}
+                      onBlur={() => setHoveredKey(null)}
+                      onClick={() => setStatusFilter(active ? 'ALL' : k.key)}
+                      className={`group flex flex-col justify-between rounded-2xl border p-3.5 text-left transition duration-200 hover:-translate-y-0.5 hover:shadow-md ${
+                        isZero && !active && !hovered
+                          ? 'border-vt-line bg-vt-surface2 opacity-85 hover:opacity-100'
+                          : k.cardClass
+                      } ${active ? k.ringClass : hovered ? k.hoverRingClass : ''}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`inline-flex h-8 w-8 items-center justify-center rounded-xl shadow-sm transition group-hover:scale-105 ${
+                            isZero && !active ? 'bg-slate-200 text-slate-500 dark:bg-slate-800 dark:text-slate-400' : k.iconClass
+                          }`}
+                        >
+                          <Icon className="h-4 w-4" />
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold tabular-nums ${
+                            isZero && !active
+                              ? 'bg-slate-200/70 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                              : k.pillClass
+                          }`}
+                        >
+                          {k.pct}
+                        </span>
+                      </div>
+
+                      <div className="mt-3.5">
+                        <div
+                          className={`font-display text-[26px] font-extrabold leading-none tabular-nums ${
+                            isZero && !active ? 'text-slate-400 dark:text-slate-500' : k.numClass
+                          }`}
+                        >
+                          {k.value}
+                        </div>
+                        <div className="mt-1.5 text-[11.5px] font-bold text-vt-ink">{k.label}</div>
+                        <div className="text-[10.5px] font-semibold text-vt-muted">{k.sublabel}</div>
+                      </div>
+
+                      {/* Exact-share micro progress bar */}
+                      <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/[0.08]">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${Math.max(isZero ? 0 : 4, Math.min(100, k.pctNum))}%`,
+                            backgroundColor: k.barColor,
+                          }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Visually separated Compliance Metric so percentages are never confused with status sum */}
+              <div className="flex flex-col lg:w-[196px] lg:border-l lg:border-dashed lg:border-vt-line lg:pl-4">
+                {(() => {
+                  const Icon = aisCard.icon;
+                  const active = statusFilter === aisCard.key;
+                  const hovered = hoveredKey === aisCard.key;
+                  return (
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      onMouseEnter={() => setHoveredKey(aisCard.key)}
+                      onMouseLeave={() => setHoveredKey(null)}
+                      onFocus={() => setHoveredKey(aisCard.key)}
+                      onBlur={() => setHoveredKey(null)}
+                      onClick={() => setStatusFilter(active ? 'ALL' : aisCard.key)}
+                      className={`group flex h-full flex-col justify-between rounded-2xl border p-3.5 text-left transition duration-200 hover:-translate-y-0.5 hover:shadow-md ${aisCard.cardClass} ${
+                        active ? aisCard.ringClass : hovered ? aisCard.hoverRingClass : ''
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={`inline-flex h-8 w-8 items-center justify-center rounded-xl shadow-sm transition group-hover:scale-105 ${aisCard.iconClass}`}>
+                          <Icon className="h-4 w-4" />
+                        </span>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold tabular-nums ${aisCard.pillClass}`}>
+                          {aisCard.pct}
+                        </span>
+                      </div>
+
+                      <div className="mt-3.5">
+                        <div className="flex items-baseline gap-1.5">
+                          <span className={`font-display text-[26px] font-extrabold leading-none tabular-nums ${aisCard.numClass}`}>
+                            {aisCard.value}
+                          </span>
+                          <span className="text-[11px] font-bold text-vt-muted">/ {counts.ALL}</span>
+                        </div>
+                        <div className="mt-1.5 text-[11.5px] font-bold text-vt-ink">{aisCard.label}</div>
+                        <div className="text-[10.5px] font-semibold text-vt-muted">{aisCard.sublabel}</div>
+                      </div>
+
+                      <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-orange-950/[0.08] dark:bg-white/[0.08]">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${Math.max(aisCard.value === 0 ? 0 : 4, Math.min(100, aisCard.pctNum))}%`,
+                            backgroundColor: aisCard.barColor,
+                          }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })()}
+              </div>
+            </div>
           </div>
         </div>
       )}

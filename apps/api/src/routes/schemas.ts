@@ -73,6 +73,11 @@ const SimNumberSchema = z
     return norm;
   });
 
+const OptionalSimNumberSchema = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  SimNumberSchema.optional()
+);
+
 const RtoCodeSchema = z
   .string()
   .trim()
@@ -121,32 +126,125 @@ export const SimulatePacketSchema = z.object({
   speedKmph: z.number().finite().min(0).max(240).default(0),
 });
 
-export const CreateVehicleSchema = z.object({
-  regNumber: IndianRegSchema,
-  alias: z.string().trim().max(60).optional(),
-  category: z.enum(['CAR', 'BIKE', 'TRUCK', 'BUS', 'SCHOOL_BUS', 'EV', 'CAB', 'TEMP_VAN']).default('CAR'),
-  groupName: z.string().trim().max(40).optional(),
-  imei: z.string().trim().regex(/^\d{15}$/, 'IMEI must be exactly 15 digits'),
-  vtsNumber: z.string().trim().max(32).optional(),
-  protocol: z.enum(['AIS140', 'GT06', 'OBD', 'DASHCAM']).optional(),
+const OptionalVtsSchema = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(/^[A-Z0-9\-_/.]{3,32}$/, 'VTS Serial must be 3–32 characters (letters, digits, -, _, /, .)')
+    .optional()
+);
+
+const OptionalIccidSchema = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(/^[A-Z0-9]{18,22}$/, 'eSIM ICCID must be 18–22 alphanumeric characters (no spaces)')
+    .optional()
+);
+
+const OptionalApnSchema = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9.-]{2,40}$/, 'SIM APN must be 2–40 valid hostname characters (no spaces)')
+    .optional()
+);
+
+export const CreateDeviceStockSchema = z.object({
+  tenantId: z.string().trim().optional(),
+  imei: z
+    .string()
+    .trim()
+    .regex(/^\d{15}$/, 'IMEI must be exactly 15 numeric digits')
+    .refine((v) => !/^0{15}$/.test(v), 'IMEI cannot be all zeros'),
+  protocol: z.enum(['AIS140', 'GT06']).default('AIS140'),
   deviceModel: z.string().trim().max(60).optional(),
+  vtsNumber: OptionalVtsSchema,
+  iccid: OptionalIccidSchema,
+  simNumber: SimNumberSchema,
+  simProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).default('Airtel IoT'),
+  simApn: OptionalApnSchema,
+  secondarySimNumber: OptionalSimNumberSchema,
+  secondarySimProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
+  secondarySimApn: OptionalApnSchema,
   isAis140: z.boolean().optional(),
   hasNavic: z.boolean().optional(),
-  simNumber: SimNumberSchema,
-  simProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
-  simApn: z.string().trim().max(40).optional(),
-  driverName: z.string().trim().max(60).optional(),
-  driverPhone: OptionalIndianPhoneSchema,
-  tenantId: z.string().trim().optional(),
-  planTerm: z.enum(['MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY']).optional(),
-  planExpiry: CalendarDateSchema.optional(),
-  odometerKm: z.number().min(0).max(2_000_000).optional(),
-  fuelCapacity: z.number().min(0).max(5000).optional(),
-  lat: z.number().min(-90).max(90).optional(),
-  lng: z.number().min(-180).max(180).optional(),
-  address: z.string().trim().max(120).optional(),
-  attributes: z.record(z.string().trim().min(1).max(60), z.string().trim().max(200)).optional(),
+  sosCount: z.number().int().min(0).max(8).optional(),
 });
+
+export const UpdateDeviceStockSchema = z.object({
+  tenantId: z.string().trim().optional(),
+  protocol: z.enum(['AIS140', 'GT06']).optional(),
+  deviceModel: z.string().trim().max(60).optional(),
+  vtsNumber: z.union([z.literal(''), OptionalVtsSchema]).optional(),
+  iccid: z.union([z.literal(''), OptionalIccidSchema]).optional(),
+  simNumber: SimNumberSchema.optional(),
+  simProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
+  simApn: OptionalApnSchema,
+  secondarySimNumber: z.union([z.literal(''), OptionalSimNumberSchema]).optional(),
+  secondarySimProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
+  secondarySimApn: z.union([z.literal(''), OptionalApnSchema]).optional(),
+  isAis140: z.boolean().optional(),
+  hasNavic: z.boolean().optional(),
+  sosCount: z.number().int().min(0).max(8).optional(),
+});
+
+export const CreateVehicleSchema = z
+  .object({
+    regNumber: IndianRegSchema,
+    alias: z.string().trim().max(60).optional(),
+    category: z.enum(['CAR', 'BIKE', 'TRUCK', 'BUS', 'SCHOOL_BUS', 'EV', 'CAB', 'TEMP_VAN']).default('CAR'),
+    groupName: z.string().trim().max(40).optional(),
+    imei: z
+      .string()
+      .trim()
+      .regex(/^\d{15}$/, 'IMEI must be exactly 15 digits')
+      .refine((v) => !/^0{15}$/.test(v), 'IMEI cannot be all zeros'),
+    vtsNumber: OptionalVtsSchema,
+    protocol: z.enum(['AIS140', 'GT06', 'OBD', 'DASHCAM']).optional(),
+    deviceModel: z.string().trim().max(60).optional(),
+    isAis140: z.boolean().optional(),
+    hasNavic: z.boolean().optional(),
+    simNumber: SimNumberSchema,
+    simProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
+    simApn: OptionalApnSchema,
+    secondarySimNumber: OptionalSimNumberSchema,
+    secondarySimProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
+    secondarySimApn: OptionalApnSchema,
+    driverName: z.string().trim().max(60).optional(),
+    driverPhone: OptionalIndianPhoneSchema,
+    tenantId: z.string().trim().optional(),
+    planTerm: z.enum(['MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY']).optional(),
+    planExpiry: CalendarDateSchema.optional(),
+    odometerKm: z.number().finite().min(0).max(2_000_000).optional(),
+    fuelCapacity: z.number().finite().min(0).max(5000).optional(),
+    lat: z.number().finite().min(-90).max(90).optional(),
+    lng: z.number().finite().min(-180).max(180).optional(),
+    address: z.string().trim().max(120).optional(),
+    attributes: z.record(z.string().trim().min(1).max(60), z.string().trim().max(200)).optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasLat = typeof data.lat === 'number';
+    const hasLng = typeof data.lng === 'number';
+    if (hasLat !== hasLng) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide both latitude and longitude together, or omit both.',
+        path: ['lat'],
+      });
+    } else if (hasLat && hasLng && Math.abs(data.lat!) < 0.0001 && Math.abs(data.lng!) < 0.0001) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Initial coordinates cannot be Null Island (0, 0). Omit coordinates to await first GPS fix.',
+        path: ['lat'],
+      });
+    }
+  });
 
 export const CreateTenantSchema = z.object({
   username: z
@@ -154,10 +252,22 @@ export const CreateTenantSchema = z.object({
     .trim()
     .min(3, 'Username must be at least 3 characters')
     .max(60)
-    .regex(/^[A-Za-z0-9_\-*@]+$/, 'Username may only contain letters, digits, _, -, *, @'),
+    .regex(/^[A-Za-z0-9_\-*@]+$/, 'Username may only contain letters, digits, _, -, *, @')
+    .refine((v) => /[A-Za-z0-9]/.test(v), 'Username must contain at least one letter or digit'),
   password: z.string().min(8, 'Password must be at least 8 characters').max(128),
   companyName: z.string().trim().min(2, 'Company name is required').max(100),
-  type: z.enum(['RESELLER', 'DEALER', 'SUB_DEALER', 'CLIENT', 'PERSONAL']).default('CLIENT'),
+  type: z.enum(['MASTER_RESELLER', 'RESELLER', 'DEALER', 'SUB_DEALER', 'CLIENT', 'PERSONAL']).default('CLIENT'),
+  parentId: z.string().trim().max(60).optional(),
+  customDomain: z.string().trim().max(120).optional(),
+  gstin: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .refine(
+      (v) => v === '' || /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(v),
+      'GSTIN must be a valid 15-character Indian GST number'
+    )
+    .optional(),
   timezone: z.string().trim().max(60).default('Asia/Kolkata'),
   inactiveTimeHours: z.number().finite().min(1).max(720).default(12),
   defaultLanguage: z.enum(['en', 'hi', 'ta']).default('en'),
@@ -181,6 +291,7 @@ export const CreateTenantSchema = z.object({
 });
 
 export const UpdateVehicleSchema = z.object({
+  regNumber: IndianRegSchema.optional(),
   alias: z.string().trim().min(1).max(60).optional(),
   category: z.enum(['CAR', 'BIKE', 'TRUCK', 'BUS', 'SCHOOL_BUS', 'EV', 'CAB', 'TEMP_VAN']).optional(),
   groupName: z.string().trim().max(40).optional(),
@@ -188,11 +299,19 @@ export const UpdateVehicleSchema = z.object({
   driverPhone: z.union([z.literal(''), IndianPhoneSchema]).optional(),
   simNumber: SimNumberSchema.optional(),
   simProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
+  simApn: z.string().trim().max(40).optional(),
+  secondarySimNumber: z.union([z.literal(''), OptionalSimNumberSchema]).optional(),
+  secondarySimProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
+  secondarySimApn: z.union([z.literal(''), OptionalApnSchema]).optional(),
+  vtsNumber: z.string().trim().max(32).optional(),
   protocol: z.enum(['AIS140', 'GT06', 'OBD', 'DASHCAM']).optional(),
   deviceModel: z.string().trim().max(60).optional(),
   isAis140: z.boolean().optional(),
   hasNavic: z.boolean().optional(),
   planTerm: z.enum(['MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY']).optional(),
+  planExpiry: CalendarDateSchema.optional(),
+  odometerKm: z.number().finite().min(0).max(2_000_000).optional(),
+  fuelCapacity: z.number().finite().min(0).max(5000).optional(),
   status: z.enum(['MOVING', 'IDLE', 'PARKED', 'NO_DATA', 'EXPIRED', 'DISABLED']).optional(),
 });
 
@@ -490,6 +609,16 @@ export const InvoiceSchema = z.object({
   targetRef: z.string().trim().min(2, 'Invoice reference required').max(120),
   subtotalInr: z.number().finite().positive('Invoice subtotal must be positive').max(10_000_000),
   gstPct: z.number().finite().min(0).max(28).default(18),
+  gstMode: z.enum(['CGST_SGST', 'IGST']).default('CGST_SGST'),
+  buyerGstin: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .refine(
+      (v) => v === '' || /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(v),
+      'Buyer GSTIN must be a valid 15-character Indian GST number'
+    )
+    .optional(),
   paymentMode: z.enum(['RAZORPAY_UPI', 'CARD', 'NEFT', 'CASH_TECH', 'PENDING']).default('PENDING'),
   status: z.enum(['PAID', 'PENDING', 'PARTIAL']).default('PENDING'),
   dueDate: CalendarDateSchema.optional(),
@@ -650,4 +779,57 @@ export const BulkUpdateVehiclesSchema = z.object({
 export const PushTokenSchema = z.object({
   token: z.string().trim().min(16, 'Valid device push token required').max(512),
   platform: z.enum(['android', 'ios', 'web']).default('android'),
+});
+
+const RoleScopeEnum = z.enum(['ADMIN', 'TRANSPORTER', 'USER', 'TECHNICIAN', 'SUPPORT']);
+
+export const CreateRoleSchema = z.object({
+  name: z.string().trim().min(2, 'Role name must be at least 2 characters').max(60),
+  scope: RoleScopeEnum.default('USER'),
+  description: z.string().trim().max(220).optional(),
+  authorities: z
+    .array(z.string().trim().min(2).max(80))
+    .min(1, 'Select at least one permission authority')
+    .max(50),
+});
+
+export const UpdateRoleSchema = z.object({
+  name: z.string().trim().min(2, 'Role name must be at least 2 characters').max(60).optional(),
+  scope: RoleScopeEnum.optional(),
+  description: z.string().trim().max(220).optional(),
+  authorities: z
+    .array(z.string().trim().min(2).max(80))
+    .min(1, 'Select at least one permission authority')
+    .max(50)
+    .optional(),
+});
+
+export const AssignUserRoleSchema = z.object({
+  roleId: z.string().trim().min(2, 'Target role ID is required').max(60),
+});
+
+export const UpdateTenantSchema = z.object({
+  name: z.string().trim().min(2, 'Organization name must be at least 2 characters').max(100).optional(),
+  type: z.enum(['SUPER_ADMIN', 'MASTER_RESELLER', 'RESELLER', 'DEALER', 'SUB_DEALER', 'CLIENT', 'PERSONAL']).optional(),
+  parentId: z.string().trim().max(60).nullable().optional(),
+  customDomain: z.string().trim().max(120).optional(),
+  gstin: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .refine(
+      (v) => v === '' || /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(v),
+      'GSTIN must be a valid 15-character Indian GST number'
+    )
+    .optional(),
+  city: z.string().trim().min(2, 'City must be at least 2 characters').max(60).optional(),
+  state: z.string().trim().min(2, 'State must be at least 2 characters').max(60).optional(),
+  phone: OptionalIndianPhoneSchema,
+  email: OptionalEmailSchema,
+  dataRestrictionDays: z.number().int().min(1).max(3650).optional(),
+  nearestPoiRadiusM: z.number().finite().min(10).max(100_000).optional(),
+  minAddressDistanceM: z.number().finite().min(0).max(100_000).optional(),
+  status: z.enum(['ACTIVE', 'SUSPENDED']).optional(),
+  subscriptionStartDate: CalendarDateSchema.optional(),
+  subscriptionDueDate: CalendarDateSchema.optional(),
 });

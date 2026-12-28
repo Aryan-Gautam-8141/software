@@ -52,9 +52,13 @@ export interface Vehicle {
   isAis140: boolean;
   hasNavic: boolean;
   hasRealHardwareStream?: boolean;
+  lastFixAt?: string;
   simNumber: string;
   simProvider: string;
   simApn: string;
+  secondarySimNumber?: string;
+  secondarySimProvider?: string;
+  secondarySimApn?: string;
   driverId?: string;
   driverName?: string;
   driverPhone?: string;
@@ -103,7 +107,13 @@ export interface Tenant {
   defaultLanguage: LangKey;
   theme: { primary: string; accent: string; brandName: string; logoUrl: string };
   vehicleCount: number;
+  totalHierarchyVehicles?: number;
+  subTenantCount?: number;
   status: string;
+  username?: string;
+  address?: string;
+  subscriptionStartDate?: string;
+  subscriptionDueDate?: string;
   createdAt?: string;
 }
 
@@ -125,6 +135,8 @@ export interface Geofence {
   badge: string;
   address: string;
   assignedVehicleCount: number;
+  insideVehicleCount?: number;
+  insideVehicleRegs?: string[];
 }
 
 export interface Poi {
@@ -235,6 +247,7 @@ export interface CoinTransaction {
 export interface Invoice {
   id: string;
   invoiceNumber: string;
+  tenantId?: string;
   tenantName: string;
   targetType: string;
   targetRef: string;
@@ -242,6 +255,8 @@ export interface Invoice {
   gstPct: number;
   gstInr: number;
   totalInr: number;
+  gstMode?: 'CGST_SGST' | 'IGST';
+  buyerGstin?: string;
   paymentMode: string;
   status: string;
   dueDate: string;
@@ -334,10 +349,30 @@ export interface Announcement {
   createdAt: string;
 }
 
+export interface AuthorityMeta {
+  code: string;
+  label: string;
+  category: string;
+  description: string;
+  enforcedOnApi: boolean;
+}
+
+export interface SafeUserRecord {
+  id: string;
+  tenantId: string;
+  email: string;
+  name: string;
+  roleId: string;
+  authorities: string[];
+  createdAt?: string;
+}
+
 export interface RoleDefinition {
   id: string;
   name: string;
-  scope: string;
+  scope: 'ADMIN' | 'TRANSPORTER' | 'USER' | 'TECHNICIAN' | 'SUPPORT' | string;
+  description?: string;
+  isSystem?: boolean;
   userCount: number;
   authorities: string[];
 }
@@ -411,6 +446,8 @@ export interface BootstrapPayload {
   callLogs: CallLog[];
   announcements: Announcement[];
   roles: RoleDefinition[];
+  users?: SafeUserRecord[];
+  authorityCatalog?: AuthorityMeta[];
   scheduledReports: ScheduledReport[];
   reportCatalog: ReportCatalogGroup[];
   commandLogs: { id: string; vehicleId: string; regNumber: string; command: string; channel: string; status: string; detail: string; createdAt: string }[];

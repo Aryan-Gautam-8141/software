@@ -11,6 +11,7 @@ import {
   hashSecret,
   requireAuth,
   requireAuthority,
+  setLiveAuthorityResolver,
   signJwt,
   verifySecret,
 } from '../middleware/auth.js';
@@ -19,12 +20,15 @@ import {
   AlertPreferencesSchema,
   AlertRuleSchema,
   AnnouncementSchema,
+  AssignUserRoleSchema,
   BulkImportVehiclesSchema,
   BulkUpdateVehiclesSchema,
   CallInitiateSchema,
   ChangePasswordSchema,
   ChangePinSchema,
   CoinTransferSchema,
+  CreateDeviceStockSchema,
+  CreateRoleSchema,
   CreateTenantSchema,
   CreateVehicleSchema,
   DocumentSchema,
@@ -51,6 +55,7 @@ import {
   TicketSchema,
   TollSchema,
   UpdateAlertRuleSchema,
+  UpdateDeviceStockSchema,
   UpdateDocumentSchema,
   UpdateDriverSchema,
   UpdateEnquirySchema,
@@ -59,6 +64,8 @@ import {
   UpdateInvoiceSchema,
   UpdateJobSheetSchema,
   UpdatePoiSchema,
+  UpdateRoleSchema,
+  UpdateTenantSchema,
   UpdateTicketSchema,
   UpdateTollSchema,
   UpdateVehicleSchema,
@@ -66,7 +73,15 @@ import {
   WalletRechargeSchema,
 } from './schemas.js';
 import { ALERT_EVENT_TYPES, ALERT_TEMPLATE_TOKENS } from '../services/alerts.js';
-import { normalizeIndianPhone, phoneDigits10 } from '../utils/validation.js';
+import {
+  AUTHORITY_CATALOG,
+  SYSTEM_ROLE_IDS,
+  VALID_AUTHORITY_CODES,
+  enrichRolesWithLiveUsers,
+  enrichTenantsWithLiveStats,
+  wouldCreateTenantCycle,
+} from '../services/rbacCatalog.js';
+import { normalizeIndianPhone, normalizeRtoCode, phoneDigits10 } from '../utils/validation.js';
 import {
   buildLaunchPreflight,
   buildPhase3Analytics,
@@ -86,7 +101,7 @@ import { computeStatsFromHistory, DEFAULT_OVERSPEED_LIMIT_KMPH, getIstDateKey } 
 import { checkPgRlsReady } from '../store/pgRepository.js';
 import { getGeocoderCacheStats, reverseGeocodeCached } from '../services/geocoderCache.js';
 import { listPushTokenCount, registerPushToken } from '../services/notifications.js';
-import { buildGeofenceRelativeLabel, parseKmlCoordinates } from '../services/geo.js';
+import { buildGeofenceRelativeLabel, isInsideGeofence, parseKmlCoordinates } from '../services/geo.js';
 import { REPORT_CATALOG, generateReportData, toCsv } from '../services/reports.js';
 import { ingestTelemetry } from '../services/telemetryPipeline.js';
 import { emitToTenant } from '../services/socketRooms.js';
@@ -115,15 +130,26 @@ function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function renderShareMapHtml(v: Vehicle, expiresAt: string): string {
+function renderShareMapHtml(v: Vehicle, expiresAt: string, token: string): string {
   const safeReg = escapeHtml(v.regNumber);
   const safeAlias = escapeHtml(v.alias);
-  const safeStatus = escapeHtml(v.status);
-  const safeAddr = escapeHtml(v.telemetry.geofenceRelative || v.telemetry.address);
+  const safeStatus = escapeHtml(v.status.replace(/_/g, ' '));
+  const safeAddr = escapeHtml(v.telemetry.geofenceRelative || v.telemetry.address || 'Awaiting first GPS fix');
   const lat = Number.isFinite(v.telemetry.lat) ? v.telemetry.lat : 0;
   const lng = Number.isFinite(v.telemetry.lng) ? v.telemetry.lng : 0;
-  const spd = Math.round(v.telemetry.speedKmph);
-  const exp = escapeHtml(new Date(expiresAt).toLocaleString('en-IN'));
+  const hasFix = !(Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001);
+  const spd = Math.round(v.telemetry.speedKmph || 0);
+  const exp = escapeHtml(
+    new Date(expiresAt).toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }) + ' IST'
+  );
+  const safeTokenJson = JSON.stringify(token);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -134,29 +160,68 @@ function renderShareMapHtml(v: Vehicle, expiresAt: string): string {
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <style>
     body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#f6faf7;color:#0c1310}
-    header{background:#0e7a3d;color:#fff;padding:12px 16px;display:flex;justify-content:space-between;align-items:center}
+    header{background:#0e7a3d;color:#fff;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px}
     header strong{font-size:16px}
-    #map{height:calc(100vh - 130px);width:100%}
-    footer{padding:10px 16px;background:#fff;border-top:1px solid #d1fae5;display:flex;flex-wrap:wrap;gap:12px;font-size:13px}
-    .pill{background:#e8f5ee;color:#0a5c2e;padding:2px 8px;border-radius:999px;font-weight:600}
+    #map-wrap{position:relative;height:calc(100vh - 118px);width:100%}
+    #map{height:100%;width:100%}
+    #notice{position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:500;background:#fff;border:2px solid #f2790d;color:#0c1310;padding:10px 16px;border-radius:12px;font-size:13px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.15);max-width:90%;text-align:center}
+    footer{padding:10px 16px;background:#fff;border-top:1px solid #d1fae5;display:flex;flex-wrap:wrap;gap:14px;font-size:13px}
+    .pill{background:#f2790d;color:#fff;padding:3px 10px;border-radius:999px;font-weight:700;font-size:12px}
   </style>
 </head>
 <body>
   <header>
     <div><strong>VandeTrack Live</strong> · ${safeReg} (${safeAlias})</div>
-    <span class="pill" style="background:#f2790d;color:#fff">${safeStatus}</span>
+    <span id="vt-status" class="pill">${safeStatus}</span>
   </header>
-  <div id="map"></div>
+  <div id="map-wrap">
+    <div id="map"></div>
+    <div id="notice" style="display:${hasFix ? 'none' : 'block'}">Awaiting first GPS fix for ${safeReg} — this page auto-updates every 10s.</div>
+  </div>
   <footer>
-    <span><strong>Speed:</strong> ${spd} km/h</span>
-    <span><strong>Location:</strong> ${safeAddr}</span>
-    <span><strong>Coordinates:</strong> ${lat.toFixed(5)}, ${lng.toFixed(5)}</span>
+    <span><strong>Speed:</strong> <span id="vt-spd">${hasFix ? `${spd} km/h` : '—'}</span></span>
+    <span><strong>Location:</strong> <span id="vt-addr">${safeAddr}</span></span>
+    <span><strong>Coordinates:</strong> <span id="vt-coords">${hasFix ? `${lat.toFixed(5)}, ${lng.toFixed(5)}` : 'Pending GPS lock'}</span></span>
     <span><strong>Valid until:</strong> ${exp}</span>
   </footer>
   <script>
-    const map = L.map('map').setView([${lat}, ${lng}], 14);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(map);
-    L.marker([${lat}, ${lng}]).addTo(map).bindPopup('<b>${safeReg}</b><br/>${spd} km/h').openPopup();
+    const token = ${safeTokenJson};
+    const initHasFix = ${hasFix ? 'true' : 'false'};
+    const map = L.map('map').setView(initHasFix ? [${lat}, ${lng}] : [22.5, 78.9], initHasFix ? 14 : 5);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors' }).addTo(map);
+    let marker = initHasFix ? L.marker([${lat}, ${lng}]).addTo(map).bindPopup('<b>${safeReg}</b><br/>${spd} km/h').openPopup() : null;
+    const poll = setInterval(async () => {
+      try {
+        const res = await fetch('/api/public/share/' + encodeURIComponent(token) + '?format=json');
+        if (res.status === 410 || res.status === 404) {
+          clearInterval(poll);
+          const n = document.getElementById('notice');
+          n.textContent = 'This temporary live tracking link has expired.';
+          n.style.display = 'block';
+          return;
+        }
+        if (!res.ok) return;
+        const d = await res.json();
+        const t = d.telemetry || {};
+        const ok = Number.isFinite(t.lat) && Number.isFinite(t.lng) && !(Math.abs(t.lat) < 0.0001 && Math.abs(t.lng) < 0.0001);
+        document.getElementById('vt-status').textContent = String(d.status || '').replace(/_/g, ' ');
+        document.getElementById('vt-addr').textContent = t.geofenceRelative || t.address || 'Awaiting first GPS fix';
+        if (ok) {
+          document.getElementById('notice').style.display = 'none';
+          const s = Math.round(t.speedKmph || 0);
+          document.getElementById('vt-spd').textContent = s + ' km/h';
+          document.getElementById('vt-coords').textContent = t.lat.toFixed(5) + ', ' + t.lng.toFixed(5);
+          if (!marker) {
+            marker = L.marker([t.lat, t.lng]).addTo(map);
+            map.setView([t.lat, t.lng], 14);
+          } else {
+            marker.setLatLng([t.lat, t.lng]);
+            map.panTo([t.lat, t.lng], { animate: true });
+          }
+          marker.bindPopup('<b>' + (d.regNumber || '') + '</b><br/>' + s + ' km/h');
+        }
+      } catch {}
+    }, 10000);
   </script>
 </body>
 </html>`;
@@ -170,7 +235,40 @@ function getSafeUser(user: (typeof state.users)[number]) {
     name: user.name,
     roleId: user.roleId,
     authorities: user.authorities,
+    createdAt: user.createdAt,
   };
+}
+
+const DEFAULT_APN_BY_PROVIDER: Record<string, string> = {
+  'Airtel IoT': 'airteliot.com',
+  Jio: 'jionet',
+  Vi: 'www',
+  BSNL: 'bsnlnet',
+};
+
+function hasSimConflict(
+  simDigits: string,
+  exclude?: { vehicleId?: string; deviceId?: string; imei?: string }
+): boolean {
+  if (!simDigits) return false;
+  const vehHit = state.vehicles.some((v) => {
+    if (exclude?.vehicleId && v.id === exclude.vehicleId) return false;
+    if (exclude?.imei && v.imei === exclude.imei) return false;
+    return (
+      v.simNumber.replace(/\D/g, '') === simDigits ||
+      (v.secondarySimNumber ? v.secondarySimNumber.replace(/\D/g, '') === simDigits : false)
+    );
+  });
+  if (vehHit) return true;
+  if (!Array.isArray(state.devices)) return false;
+  return state.devices.some((d) => {
+    if (exclude?.deviceId && d.id === exclude.deviceId) return false;
+    if (exclude?.imei && d.imei === exclude.imei) return false;
+    return (
+      d.simNumber.replace(/\D/g, '') === simDigits ||
+      (d.secondarySimNumber ? d.secondarySimNumber.replace(/\D/g, '') === simDigits : false)
+    );
+  });
 }
 
 function checkWebhookSecret(secretHeader: string | undefined): boolean {
@@ -183,6 +281,12 @@ function checkWebhookSecret(secretHeader: string | undefined): boolean {
 export function createApiRouter(io: SocketServer) {
   const router = Router();
   const loginLimiter = createRateLimiter(20, 15 * 60 * 1000);
+
+  // Live authority lookup so RBAC role edits & user reassignments take effect immediately
+  setLiveAuthorityResolver((userId) => {
+    const u = state.users.find((x) => x.id === userId);
+    return u ? u.authorities : null;
+  });
   const pinLimiter = createRateLimiter(10, 15 * 60 * 1000);
 
   // ---------------- Authentication ----------------
@@ -431,13 +535,31 @@ export function createApiRouter(io: SocketServer) {
       DISABLED: scopedVehicles.filter((v) => v.status === 'DISABLED').length,
       AIS140: scopedVehicles.filter((v) => v.isAis140).length,
     };
+    const enrichedTenants = enrichTenantsWithLiveStats(scopedTenants, state.tenants, state.vehicles);
+    const enrichedGeofences = scopedGeofences.map((gf) => {
+      const insideRegs = scopedVehicles
+        .filter(
+          (v) =>
+            Number.isFinite(v.telemetry.lat) &&
+            Number.isFinite(v.telemetry.lng) &&
+            !(Math.abs(v.telemetry.lat) < 0.0001 && Math.abs(v.telemetry.lng) < 0.0001) &&
+            isInsideGeofence({ lat: v.telemetry.lat, lng: v.telemetry.lng }, gf)
+        )
+        .map((v) => v.regNumber);
+      return {
+        ...gf,
+        assignedVehicleCount: scopedVehicles.length,
+        insideVehicleCount: insideRegs.length,
+        insideVehicleRegs: insideRegs,
+      };
+    });
     res.json({
-      brand: scopedTenants[0] || state.tenants[0],
+      brand: enrichedTenants[0] || state.tenants[0],
       simulatorEnabled: config.simulatorEnabled,
       counts,
-      tenants: scopedTenants,
+      tenants: enrichedTenants,
       vehicles: scopedVehicles,
-      geofences: scopedGeofences,
+      geofences: enrichedGeofences,
       pois: scopedPois,
       alerts: scopedAlerts,
       alertRules: scopedRules,
@@ -457,7 +579,12 @@ export function createApiRouter(io: SocketServer) {
       enquiries: state.enquiries.filter((eq) => (eq.tenantId ? allowed.has(eq.tenantId) : isRoot)),
       callLogs: state.callLogs.filter((cl) => (cl.tenantId ? allowed.has(cl.tenantId) : isRoot)),
       announcements: state.announcements,
-      roles: state.roles,
+      roles: enrichRolesWithLiveUsers(
+        state.roles,
+        state.users.filter((u) => allowed.has(u.tenantId))
+      ),
+      users: state.users.filter((u) => allowed.has(u.tenantId)).map(getSafeUser),
+      authorityCatalog: AUTHORITY_CATALOG,
       scheduledReports: state.scheduledReports.filter((sr) => (sr.tenantId ? allowed.has(sr.tenantId) : isRoot)),
       reportCatalog: REPORT_CATALOG,
       commandLogs: scopedCmdLogs,
@@ -492,8 +619,25 @@ export function createApiRouter(io: SocketServer) {
     const b = parsed.data;
     const regNorm = b.regNumber.toUpperCase().trim();
     const targetTenantId = b.tenantId || req.auth!.tenantId || 't-cli-1';
-    if (!canAccessTenant(req.auth, targetTenantId, state.tenants)) {
+    const targetTenant = state.tenants.find((t) => t.id === targetTenantId);
+    if (!targetTenant) {
+      return res.status(404).json({ error: 'Selected transporter account does not exist.' });
+    }
+    if (!canAccessTenant(req.auth, targetTenant.id, state.tenants)) {
       return res.status(403).json({ error: 'Access denied: cannot register vehicle under another tenant.' });
+    }
+    const existingStock = Array.isArray(state.devices)
+      ? state.devices.find((d) => d.imei === b.imei)
+      : undefined;
+    if (existingStock && !canAccessTenant(req.auth, existingStock.tenantId, state.tenants)) {
+      return res.status(403).json({
+        error: `IMEI ${b.imei} belongs to another organization's device stock inventory.`,
+      });
+    }
+    if (targetTenant.status === 'SUSPENDED') {
+      return res.status(409).json({
+        error: `Cannot register vehicle under suspended account "${targetTenant.name}". Activate the account first.`,
+      });
     }
     if (state.vehicles.some((v) => v.imei === b.imei)) {
       return res.status(409).json({ error: `IMEI ${b.imei} is already registered.` });
@@ -501,30 +645,161 @@ export function createApiRouter(io: SocketServer) {
     if (state.vehicles.some((v) => v.regNumber.toUpperCase() === regNorm)) {
       return res.status(409).json({ error: `Vehicle ${regNorm} is already registered.` });
     }
-    if (state.vehicles.some((v) => v.simNumber.replace(/\D/g, '') === b.simNumber)) {
-      return res.status(409).json({ error: `SIM number ${b.simNumber} is already assigned to another vehicle.` });
+    const simDigits = b.simNumber.replace(/\D/g, '');
+    if (hasSimConflict(simDigits, { imei: b.imei })) {
+      return res.status(409).json({ error: `SIM number ${b.simNumber} is already assigned to another vehicle or device.` });
+    }
+    const resolvedSecondarySim = b.secondarySimNumber ?? existingStock?.secondarySimNumber;
+    const secSimDigits = resolvedSecondarySim ? resolvedSecondarySim.replace(/\D/g, '') : '';
+    if (secSimDigits) {
+      if (secSimDigits === simDigits) {
+        return res.status(400).json({ error: 'Secondary SIM number must be different from Primary SIM number.' });
+      }
+      if (hasSimConflict(secSimDigits, { imei: b.imei })) {
+        return res.status(409).json({
+          error: `Secondary SIM number ${resolvedSecondarySim} is already assigned to another vehicle or device.`,
+        });
+      }
+    }
+
+    // Enforce hardware protocol coherence & inherit missing metadata from paired stock device
+    const resolvedProtocol = b.protocol || existingStock?.protocol || (b.isAis140 ? 'AIS140' : 'GT06');
+    if (resolvedProtocol === 'GT06' && (b.isAis140 === true || b.hasNavic === true)) {
+      return res.status(400).json({
+        error: 'GT06 protocol (TCP :5023) cannot be marked as AIS-140 Certified or IRNSS/NavIC.',
+      });
+    }
+    const isAis140 =
+      resolvedProtocol === 'AIS140'
+        ? (b.isAis140 ?? existingStock?.isAis140 ?? true)
+        : Boolean(resolvedProtocol !== 'GT06' && b.isAis140);
+    const hasNavic =
+      resolvedProtocol === 'AIS140'
+        ? (b.hasNavic ?? existingStock?.hasNavic ?? isAis140)
+        : Boolean(resolvedProtocol !== 'GT06' && isAis140 && b.hasNavic);
+
+    const resolvedVts = b.vtsNumber ?? existingStock?.vtsNumber;
+    if (resolvedVts) {
+      const vtsUpper = resolvedVts.toUpperCase();
+      const vtsVehDup = state.vehicles.some((v) => (v.vtsNumber || '').toUpperCase() === vtsUpper);
+      const vtsDevDup =
+        Array.isArray(state.devices) &&
+        state.devices.some((d) => d.imei !== b.imei && (d.vtsNumber || '').toUpperCase() === vtsUpper);
+      if (vtsVehDup || vtsDevDup) {
+        return res.status(409).json({ error: `VTS Serial ${vtsUpper} is already registered on another vehicle or device.` });
+      }
+    }
+
+    // Sanitize & validate vehicle attributes (RTO code, overspeed limit, chassis/engine, ICCID, SOS count)
+    const cleanAttributes: Record<string, string> = {};
+    if (b.attributes) {
+      for (const [k, rawVal] of Object.entries(b.attributes)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        cleanAttributes[k] = rawVal.trim();
+      }
+    }
+    if (existingStock?.iccid && !cleanAttributes.iccid) {
+      cleanAttributes.iccid = existingStock.iccid;
+    }
+    if (existingStock && cleanAttributes.sosCount === undefined) {
+      cleanAttributes.sosCount = String(existingStock.sosCount);
+    }
+    if (cleanAttributes.iccid) {
+      const iccidUpper = cleanAttributes.iccid.toUpperCase();
+      if (!/^[A-Z0-9]{18,22}$/.test(iccidUpper)) {
+        return res.status(400).json({ error: 'eSIM ICCID must be 18–22 alphanumeric characters (no spaces).' });
+      }
+      const iccidVehDup = state.vehicles.some((v) => (v.attributes?.iccid || '').toUpperCase() === iccidUpper);
+      const iccidDevDup =
+        Array.isArray(state.devices) &&
+        state.devices.some((d) => d.imei !== b.imei && (d.iccid || '').toUpperCase() === iccidUpper);
+      if (iccidVehDup || iccidDevDup) {
+        return res.status(409).json({ error: `eSIM ICCID ${iccidUpper} is already assigned to another vehicle or device.` });
+      }
+      cleanAttributes.iccid = iccidUpper;
+    }
+    if (cleanAttributes.rtoCode) {
+      const normRto = normalizeRtoCode(cleanAttributes.rtoCode);
+      if (!normRto) {
+        return res.status(400).json({ error: 'Enter a valid Indian RTO code (e.g. RJ-14).' });
+      }
+      cleanAttributes.rtoCode = normRto;
+    }
+    if (cleanAttributes.overspeedLimitKmph) {
+      const lim = Number(cleanAttributes.overspeedLimitKmph);
+      if (!Number.isFinite(lim) || lim < 20 || lim > 200) {
+        return res.status(400).json({ error: 'Overspeed limit must be between 20 and 200 km/h.' });
+      }
+      cleanAttributes.overspeedLimitKmph = String(Math.round(lim));
+    }
+    if (cleanAttributes.chassisNumber) {
+      const ch = cleanAttributes.chassisNumber.toUpperCase();
+      if (!/^[A-Z0-9\-/]{3,40}$/.test(ch)) {
+        return res.status(400).json({ error: 'Chassis number must be 3–40 chars (letters, digits, -, /).' });
+      }
+      cleanAttributes.chassisNumber = ch;
+    }
+    if (cleanAttributes.engineNumber) {
+      const en = cleanAttributes.engineNumber.toUpperCase();
+      if (!/^[A-Z0-9\-/]{3,40}$/.test(en)) {
+        return res.status(400).json({ error: 'Engine number must be 3–40 chars (letters, digits, -, /).' });
+      }
+      cleanAttributes.engineNumber = en;
+    }
+    if (cleanAttributes.sosCount !== undefined && cleanAttributes.sosCount !== '') {
+      const sc = Number(cleanAttributes.sosCount);
+      const minSos = resolvedProtocol === 'AIS140' ? 1 : 0;
+      if (!Number.isInteger(sc) || sc < minSos || sc > 8) {
+        return res.status(400).json({
+          error:
+            resolvedProtocol === 'AIS140'
+              ? 'AIS-140 devices require 1–8 SOS panic buttons.'
+              : 'SOS panic buttons must be a whole number between 0 and 8.',
+        });
+      }
+      cleanAttributes.sosCount = String(sc);
     }
 
     const nowIso = new Date().toISOString();
-    const isAis140 = Boolean(b.isAis140 ?? (b.protocol === 'AIS140'));
     const hasCoords = typeof b.lat === 'number' && typeof b.lng === 'number';
+    const simProvider = b.simProvider || existingStock?.simProvider || 'Airtel IoT';
+    const secondarySimProvider = resolvedSecondarySim
+      ? b.secondarySimProvider ||
+        existingStock?.secondarySimProvider ||
+        (simProvider === 'Jio' ? 'Airtel IoT' : 'Jio')
+      : undefined;
+    const secondarySimApn = resolvedSecondarySim
+      ? b.secondarySimApn ||
+        existingStock?.secondarySimApn ||
+        (secondarySimProvider ? DEFAULT_APN_BY_PROVIDER[secondarySimProvider] : undefined)
+      : undefined;
     const newVehicle: Vehicle = {
       id: `veh-${crypto.randomUUID().slice(0, 12)}`,
-      tenantId: targetTenantId,
+      tenantId: targetTenant.id,
       regNumber: regNorm,
       alias: b.alias || regNorm,
       category: b.category,
       groupName: b.groupName || 'General',
       imei: b.imei,
-      vtsNumber: b.vtsNumber || undefined,
-      protocol: b.protocol || (isAis140 ? 'AIS140' : 'GT06'),
-      deviceModel: b.deviceModel || (isAis140 ? 'VandeTrack VT-140 (AIS-140)' : 'Concox GT06N'),
+      vtsNumber: resolvedVts || undefined,
+      protocol: resolvedProtocol,
+      deviceModel:
+        b.deviceModel ||
+        existingStock?.deviceModel ||
+        (isAis140 ? 'VandeTrack VT-140 (AIS-140)' : 'Concox GT06N'),
       isAis140,
-      hasNavic: Boolean(isAis140 || b.hasNavic),
+      hasNavic,
       hasRealHardwareStream: false,
       simNumber: b.simNumber,
-      simProvider: b.simProvider || 'Airtel IoT',
-      simApn: b.simApn || 'airteliot.com',
+      simProvider,
+      simApn: b.simApn || existingStock?.simApn || DEFAULT_APN_BY_PROVIDER[simProvider] || 'airteliot.com',
+      ...(resolvedSecondarySim
+        ? {
+            secondarySimNumber: resolvedSecondarySim,
+            secondarySimProvider,
+            secondarySimApn,
+          }
+        : {}),
       driverName: b.driverName || 'Unassigned',
       driverPhone: b.driverPhone || '',
       status: 'NO_DATA',
@@ -562,20 +837,31 @@ export function createApiRouter(io: SocketServer) {
         batteryPct: 0,
         satellites: 0,
         fuelLiters: 0,
-        fuelCapacity: b.fuelCapacity ?? 0,
+        fuelCapacity: b.category === 'EV' ? 0 : (b.fuelCapacity ?? 0),
         recordedAt: nowIso,
         address: b.address || 'Awaiting first GPS fix',
       },
       playbackHistory: [],
-      ...(b.attributes && Object.keys(b.attributes).length > 0 ? { attributes: b.attributes } : {}),
+      ...(Object.keys(cleanAttributes).length > 0 ? { attributes: cleanAttributes } : {}),
     };
     state.vehicles.unshift(newVehicle);
-    // Remove from unregistered queue if present
+    // Remove from unregistered queue if present & mark matching stock device as ASSIGNED
     state.unregisteredDevices = state.unregisteredDevices.filter((d) => d.imei !== b.imei);
+    if (Array.isArray(state.devices)) {
+      const stocked = state.devices.find((d) => d.imei === b.imei);
+      if (stocked) {
+        stocked.status = 'ASSIGNED';
+        stocked.assignedVehicleId = newVehicle.id;
+        stocked.tenantId = newVehicle.tenantId;
+        stocked.secondarySimNumber = newVehicle.secondarySimNumber;
+        stocked.secondarySimProvider = newVehicle.secondarySimProvider;
+        stocked.secondarySimApn = newVehicle.secondarySimApn;
+      }
+    }
     if (config.traccarEnabled) {
       void syncDeviceToTraccar(newVehicle);
     }
-    scheduleSaveState(state);
+    flushStateSave(state);
     emitToTenant(io, newVehicle.tenantId, 'vehicle:created', newVehicle);
     res.status(201).json(newVehicle);
   });
@@ -618,14 +904,94 @@ export function createApiRouter(io: SocketServer) {
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update payload' });
     }
-    if (
-      parsed.data.simNumber !== undefined &&
-      state.vehicles.some((other) => other.id !== v.id && other.simNumber.replace(/\D/g, '') === parsed.data.simNumber)
-    ) {
-      return res.status(409).json({ error: `SIM number ${parsed.data.simNumber} is already assigned to another vehicle.` });
+    const b = parsed.data;
+    const prevReg = v.regNumber;
+    if (b.regNumber !== undefined) {
+      const regNorm = b.regNumber.toUpperCase().trim();
+      if (state.vehicles.some((other) => other.id !== v.id && other.regNumber.toUpperCase() === regNorm)) {
+        return res.status(409).json({ error: `Vehicle registration ${regNorm} already exists.` });
+      }
+      v.regNumber = regNorm;
     }
-    Object.assign(v, parsed.data);
-    scheduleSaveState(state);
+    const nextPrimarySim = b.simNumber !== undefined ? b.simNumber : v.simNumber;
+    const nextPrimaryDigits = nextPrimarySim.replace(/\D/g, '');
+    if (b.simNumber !== undefined && hasSimConflict(nextPrimaryDigits, { vehicleId: v.id, imei: v.imei })) {
+      return res.status(409).json({ error: `SIM number ${b.simNumber} is already assigned to another vehicle or device.` });
+    }
+    const nextSecondarySim =
+      b.secondarySimNumber !== undefined ? (b.secondarySimNumber || undefined) : v.secondarySimNumber;
+    const nextSecDigits = nextSecondarySim ? nextSecondarySim.replace(/\D/g, '') : '';
+    if (nextSecDigits) {
+      if (nextSecDigits === nextPrimaryDigits) {
+        return res.status(400).json({ error: 'Secondary SIM number must be different from Primary SIM number.' });
+      }
+      if (hasSimConflict(nextSecDigits, { vehicleId: v.id, imei: v.imei })) {
+        return res.status(409).json({
+          error: `Secondary SIM number ${nextSecondarySim} is already assigned to another vehicle or device.`,
+        });
+      }
+    }
+    const {
+      fuelCapacity,
+      regNumber: _ignoredReg,
+      secondarySimNumber: _ignoredSecSim,
+      secondarySimProvider: _ignoredSecProv,
+      secondarySimApn: _ignoredSecApn,
+      ...rest
+    } = b;
+    Object.assign(v, rest);
+    if (nextSecondarySim) {
+      v.secondarySimNumber = nextSecondarySim;
+      const nextSecProv =
+        b.secondarySimProvider ?? v.secondarySimProvider ?? (v.simProvider === 'Jio' ? 'Airtel IoT' : 'Jio');
+      v.secondarySimProvider = nextSecProv;
+      v.secondarySimApn =
+        b.secondarySimApn !== undefined
+          ? b.secondarySimApn || DEFAULT_APN_BY_PROVIDER[nextSecProv] || 'jionet'
+          : b.secondarySimProvider !== undefined
+            ? DEFAULT_APN_BY_PROVIDER[nextSecProv] || v.secondarySimApn
+            : v.secondarySimApn || DEFAULT_APN_BY_PROVIDER[nextSecProv] || 'jionet';
+    } else if (b.secondarySimNumber === '') {
+      v.secondarySimNumber = undefined;
+      v.secondarySimProvider = undefined;
+      v.secondarySimApn = undefined;
+    }
+    if (fuelCapacity !== undefined) {
+      v.telemetry.fuelCapacity = fuelCapacity;
+    }
+    // Keep paired stock device record in sync with any hardware/SIM updates on the vehicle
+    if (Array.isArray(state.devices)) {
+      const pairedDev = state.devices.find((d) => d.assignedVehicleId === v.id || d.imei === v.imei);
+      if (pairedDev) {
+        if (b.simNumber !== undefined) pairedDev.simNumber = v.simNumber;
+        if (b.simProvider !== undefined) pairedDev.simProvider = v.simProvider;
+        if (b.simApn !== undefined) pairedDev.simApn = v.simApn;
+        pairedDev.secondarySimNumber = v.secondarySimNumber;
+        pairedDev.secondarySimProvider = v.secondarySimProvider;
+        pairedDev.secondarySimApn = v.secondarySimApn;
+        if (b.vtsNumber !== undefined) pairedDev.vtsNumber = v.vtsNumber || undefined;
+        if (b.deviceModel !== undefined) pairedDev.deviceModel = v.deviceModel;
+        if (b.protocol === 'AIS140' || b.protocol === 'GT06') pairedDev.protocol = b.protocol;
+        if (b.isAis140 !== undefined) pairedDev.isAis140 = b.isAis140;
+        if (b.hasNavic !== undefined) pairedDev.hasNavic = b.hasNavic;
+      }
+    }
+    // Cascade registration rename across documents, expenses, tolls & alerts so history never splits
+    if (b.regNumber !== undefined && v.regNumber !== prevReg) {
+      for (const doc of state.documents) {
+        if (doc.vehicleId === v.id) doc.regNumber = v.regNumber;
+      }
+      for (const exp of state.expenses) {
+        if (exp.vehicleId === v.id) exp.regNumber = v.regNumber;
+      }
+      for (const tol of state.tolls) {
+        if (tol.vehicleReg.toUpperCase() === prevReg.toUpperCase()) tol.vehicleReg = v.regNumber;
+      }
+      for (const alt of state.alerts) {
+        if (alt.vehicleId === v.id) alt.regNumber = v.regNumber;
+      }
+    }
+    flushStateSave(state);
     emitToTenant(io, v.tenantId, 'vehicle:updated', v);
     res.json(v);
   });
@@ -637,15 +1003,24 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Access denied for this vehicle.' });
     }
     const [removed] = state.vehicles.splice(idx, 1);
-    // Revoke any active public share links tied to the deleted vehicle
+    // Revoke any active public share links & clean up orphaned documents tied to the deleted vehicle
     state.shareLinks = state.shareLinks.filter((l) => l.vehicleId !== removed.id);
-    // Clear dangling vehicle assignments on drivers
+    state.documents = state.documents.filter((d) => d.vehicleId !== removed.id);
+    // Clear dangling vehicle assignments on drivers & release paired stock device back to STOCK
     for (const d of state.drivers) {
       if (d.assignedVehicleId === removed.id) {
         d.assignedVehicleId = undefined;
       }
     }
-    scheduleSaveState(state);
+    if (Array.isArray(state.devices)) {
+      for (const dev of state.devices) {
+        if (dev.assignedVehicleId === removed.id || dev.imei === removed.imei) {
+          dev.status = 'STOCK';
+          dev.assignedVehicleId = undefined;
+        }
+      }
+    }
+    flushStateSave(state);
     emitToTenant(io, removed.tenantId, 'vehicle:deleted', { id: removed.id });
     res.json({ ok: true, id: removed.id });
   });
@@ -663,23 +1038,48 @@ export function createApiRouter(io: SocketServer) {
     parsed.data.vehicles.forEach((b, idx) => {
       const regNorm = b.regNumber.toUpperCase().trim();
       const targetTenantId = b.tenantId || req.auth!.tenantId || 't-cli-1';
+      const bulkTenant = state.tenants.find((t) => t.id === targetTenantId);
+      if (!bulkTenant) {
+        errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'Target tenant not found' });
+        return;
+      }
       if (!canAccessTenant(req.auth, targetTenantId, state.tenants)) {
         errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'Cross-tenant access denied' });
+        return;
+      }
+      if (bulkTenant.status === 'SUSPENDED') {
+        errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'Target account is suspended' });
         return;
       }
       if (state.vehicles.some((v) => v.imei === b.imei)) {
         errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'Duplicate IMEI' });
         return;
       }
+      const bulkStocked = Array.isArray(state.devices)
+        ? state.devices.find((d) => d.imei === b.imei)
+        : undefined;
+      if (bulkStocked && !canAccessTenant(req.auth, bulkStocked.tenantId, state.tenants)) {
+        errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'IMEI belongs to another tenant inventory' });
+        return;
+      }
       if (state.vehicles.some((v) => v.regNumber.toUpperCase() === regNorm)) {
         errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'Duplicate vehicle number' });
         return;
       }
-      if (state.vehicles.some((v) => v.simNumber.replace(/\D/g, '') === b.simNumber)) {
+      if (hasSimConflict(b.simNumber.replace(/\D/g, ''), { imei: b.imei })) {
         errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'Duplicate SIM number' });
         return;
       }
-      const isAis140 = Boolean(b.isAis140 ?? (b.protocol === 'AIS140'));
+      const bulkProto = b.protocol || bulkStocked?.protocol || (b.isAis140 ? 'AIS140' : 'GT06');
+      if (bulkProto === 'GT06' && (b.isAis140 === true || b.hasNavic === true)) {
+        errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'GT06 cannot enable AIS-140 / NavIC' });
+        return;
+      }
+      const isAis140 =
+        bulkProto === 'AIS140' ? (b.isAis140 ?? bulkStocked?.isAis140 ?? true) : Boolean(bulkProto !== 'GT06' && b.isAis140);
+      const bulkNavic =
+        bulkProto === 'AIS140' ? (b.hasNavic ?? bulkStocked?.hasNavic ?? isAis140) : false;
+      const bulkSimProvider = b.simProvider || bulkStocked?.simProvider || 'Airtel IoT';
       const hasCoords = typeof b.lat === 'number' && typeof b.lng === 'number';
       const newVehicle: Vehicle = {
         id: `veh-${crypto.randomUUID().slice(0, 12)}`,
@@ -689,15 +1089,15 @@ export function createApiRouter(io: SocketServer) {
         category: b.category,
         groupName: b.groupName || 'Bulk Imported',
         imei: b.imei,
-        vtsNumber: b.vtsNumber || undefined,
-        protocol: b.protocol || (isAis140 ? 'AIS140' : 'GT06'),
-        deviceModel: b.deviceModel || (isAis140 ? 'VandeTrack VT-140 (AIS-140)' : 'Concox GT06N'),
+        vtsNumber: b.vtsNumber || bulkStocked?.vtsNumber || undefined,
+        protocol: bulkProto,
+        deviceModel: b.deviceModel || bulkStocked?.deviceModel || (isAis140 ? 'VandeTrack VT-140 (AIS-140)' : 'Concox GT06N'),
         isAis140,
-        hasNavic: Boolean(isAis140 || b.hasNavic),
+        hasNavic: bulkNavic,
         hasRealHardwareStream: false,
         simNumber: b.simNumber,
-        simProvider: b.simProvider || 'Airtel IoT',
-        simApn: b.simApn || 'airteliot.com',
+        simProvider: bulkSimProvider,
+        simApn: b.simApn || bulkStocked?.simApn || DEFAULT_APN_BY_PROVIDER[bulkSimProvider] || 'airteliot.com',
         driverName: b.driverName || 'Unassigned',
         driverPhone: b.driverPhone || '',
         status: 'NO_DATA',
@@ -743,6 +1143,11 @@ export function createApiRouter(io: SocketServer) {
       };
       state.vehicles.unshift(newVehicle);
       state.unregisteredDevices = state.unregisteredDevices.filter((d) => d.imei !== b.imei);
+      if (bulkStocked) {
+        bulkStocked.status = 'ASSIGNED';
+        bulkStocked.assignedVehicleId = newVehicle.id;
+        bulkStocked.tenantId = newVehicle.tenantId;
+      }
       if (config.traccarEnabled) {
         void syncDeviceToTraccar(newVehicle);
       }
@@ -750,8 +1155,280 @@ export function createApiRouter(io: SocketServer) {
       emitToTenant(io, newVehicle.tenantId, 'vehicle:created', newVehicle);
     });
 
-    if (imported.length > 0) scheduleSaveState(state);
+    if (imported.length > 0) flushStateSave(state);
     res.status(201).json({ importedCount: imported.length, errorCount: errors.length, imported, errors });
+  });
+
+  // ---------------- Standalone Device Stock Inventory (Add Device Tab) ----------------
+  router.get('/devices', requireAuth, (req, res) => {
+    if (!Array.isArray(state.devices)) state.devices = [];
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.toUpperCase() : '';
+    const tenantFilter = typeof req.query.tenantId === 'string' ? req.query.tenantId.trim() : '';
+    const devices = state.devices
+      .filter((d) => allowed.has(d.tenantId))
+      .filter((d) => !tenantFilter || d.tenantId === tenantFilter)
+      .filter((d) => !statusFilter || statusFilter === 'ALL' || d.status === statusFilter);
+    res.json({ devices });
+  });
+
+  router.post('/devices', requireAuth, (req, res) => {
+    if (!Array.isArray(state.devices)) state.devices = [];
+    const parsed = CreateDeviceStockSchema.safeParse({
+      ...req.body,
+      sosCount:
+        req.body?.sosCount !== undefined && req.body?.sosCount !== ''
+          ? Number(req.body.sosCount)
+          : undefined,
+    });
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid device payload' });
+    }
+    const b = parsed.data;
+    const targetTenantId = b.tenantId || req.auth!.tenantId || 't-cli-1';
+    const targetTenant = state.tenants.find((t) => t.id === targetTenantId);
+    if (!targetTenant) {
+      return res.status(404).json({ error: 'Selected transporter account does not exist.' });
+    }
+    if (!canAccessTenant(req.auth, targetTenant.id, state.tenants)) {
+      return res.status(403).json({ error: 'Access denied for target tenant.' });
+    }
+    if (targetTenant.status === 'SUSPENDED') {
+      return res.status(409).json({
+        error: `Cannot assign hardware to suspended account "${targetTenant.name}". Activate the account first.`,
+      });
+    }
+    // Enforce hardware protocol coherence (GT06 on :5023 cannot be AIS-140 Dual-IP / NavIC)
+    if (b.protocol === 'GT06' && (b.isAis140 === true || b.hasNavic === true)) {
+      return res.status(400).json({
+        error: 'GT06 protocol (TCP :5023) cannot be marked as AIS-140 Certified or IRNSS/NavIC. Switch protocol to AIS-140.',
+      });
+    }
+    const isAis140 = b.protocol === 'AIS140' ? (b.isAis140 ?? true) : false;
+    const hasNavic = b.protocol === 'AIS140' ? (b.hasNavic ?? isAis140) : false;
+    const sosCount = b.sosCount !== undefined ? b.sosCount : b.protocol === 'AIS140' ? 2 : 1;
+    if (b.protocol === 'AIS140' && sosCount < 1) {
+      return res.status(400).json({
+        error: 'AIS-140 / NavIC devices require at least 1 SOS panic button (1–8).',
+      });
+    }
+    if (state.vehicles.some((v) => v.imei === b.imei) || state.devices.some((d) => d.imei === b.imei)) {
+      return res.status(409).json({ error: `Device with IMEI ${b.imei} is already registered.` });
+    }
+    const simDigits = b.simNumber.replace(/\D/g, '');
+    if (hasSimConflict(simDigits)) {
+      return res.status(409).json({ error: `SIM number ${b.simNumber} is already assigned to another device.` });
+    }
+    const secSimDigits = b.secondarySimNumber ? b.secondarySimNumber.replace(/\D/g, '') : '';
+    if (secSimDigits) {
+      if (secSimDigits === simDigits) {
+        return res.status(400).json({ error: 'Secondary SIM number must be different from Primary SIM number.' });
+      }
+      if (hasSimConflict(secSimDigits)) {
+        return res.status(409).json({
+          error: `Secondary SIM number ${b.secondarySimNumber} is already assigned to another device.`,
+        });
+      }
+    }
+    if (b.iccid) {
+      const iccidUpper = b.iccid.toUpperCase();
+      if (
+        state.devices.some((d) => (d.iccid || '').toUpperCase() === iccidUpper) ||
+        state.vehicles.some((v) => (v.attributes?.iccid || '').toUpperCase() === iccidUpper)
+      ) {
+        return res.status(409).json({ error: `eSIM ICCID ${iccidUpper} is already assigned to another device.` });
+      }
+    }
+    if (b.vtsNumber) {
+      const vtsUpper = b.vtsNumber.toUpperCase();
+      if (
+        state.devices.some((d) => (d.vtsNumber || '').toUpperCase() === vtsUpper) ||
+        state.vehicles.some((v) => (v.vtsNumber || '').toUpperCase() === vtsUpper)
+      ) {
+        return res.status(409).json({ error: `VTS Serial ${vtsUpper} is already registered on another device.` });
+      }
+    }
+    const secProvider = b.secondarySimNumber
+      ? b.secondarySimProvider || (b.simProvider === 'Jio' ? 'Airtel IoT' : 'Jio')
+      : undefined;
+    const secApn = b.secondarySimNumber
+      ? b.secondarySimApn || (secProvider ? DEFAULT_APN_BY_PROVIDER[secProvider] : undefined)
+      : undefined;
+    const dev = {
+      id: `dev-${crypto.randomUUID().slice(0, 10)}`,
+      tenantId: targetTenant.id,
+      imei: b.imei,
+      protocol: b.protocol,
+      deviceModel: b.deviceModel?.trim() || (isAis140 ? 'VandeTrack VT-140 (AIS-140)' : 'Concox GT06N'),
+      vtsNumber: b.vtsNumber || undefined,
+      iccid: b.iccid || undefined,
+      simNumber: b.simNumber,
+      simProvider: b.simProvider,
+      simApn: b.simApn || DEFAULT_APN_BY_PROVIDER[b.simProvider] || 'airteliot.com',
+      ...(b.secondarySimNumber
+        ? {
+            secondarySimNumber: b.secondarySimNumber,
+            secondarySimProvider: secProvider,
+            secondarySimApn: secApn,
+          }
+        : {}),
+      isAis140,
+      hasNavic,
+      sosCount,
+      status: 'STOCK' as const,
+      createdAt: new Date().toISOString(),
+    };
+    state.devices.unshift(dev);
+    state.unregisteredDevices = state.unregisteredDevices.filter((u) => u.imei !== b.imei);
+    flushStateSave(state);
+    res.status(201).json(dev);
+  });
+
+  router.patch('/devices/:id', requireAuth, (req, res) => {
+    if (!Array.isArray(state.devices)) state.devices = [];
+    const dev = state.devices.find((d) => d.id === req.params.id);
+    if (!dev) return res.status(404).json({ error: 'Device not found' });
+    if (!canAccessTenant(req.auth, dev.tenantId, state.tenants)) {
+      return res.status(403).json({ error: 'Access denied for this device.' });
+    }
+    if (dev.status === 'ASSIGNED') {
+      return res.status(409).json({
+        error: 'Device is already paired to an active vehicle. Edit hardware details from the Vehicle Edit modal.',
+      });
+    }
+    const parsed = UpdateDeviceStockSchema.safeParse({
+      ...req.body,
+      sosCount:
+        req.body?.sosCount !== undefined && req.body?.sosCount !== ''
+          ? Number(req.body.sosCount)
+          : undefined,
+    });
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid device update payload' });
+    }
+    const b = parsed.data;
+    if (b.tenantId !== undefined && b.tenantId !== dev.tenantId) {
+      const targetTenant = state.tenants.find((t) => t.id === b.tenantId);
+      if (!targetTenant) return res.status(404).json({ error: 'Target transporter account not found.' });
+      if (!canAccessTenant(req.auth, targetTenant.id, state.tenants)) {
+        return res.status(403).json({ error: 'Access denied for target transporter.' });
+      }
+      if (targetTenant.status === 'SUSPENDED') {
+        return res.status(409).json({ error: `Cannot assign device to suspended account "${targetTenant.name}".` });
+      }
+    }
+    const nextProtocol = b.protocol ?? dev.protocol;
+    const nextIsAis140 =
+      nextProtocol === 'GT06'
+        ? b.isAis140 === true
+          ? true
+          : false
+        : b.isAis140 !== undefined
+          ? b.isAis140
+          : dev.isAis140;
+    const nextHasNavic =
+      nextProtocol === 'GT06'
+        ? b.hasNavic === true
+          ? true
+          : false
+        : b.hasNavic !== undefined
+          ? b.hasNavic
+          : dev.hasNavic;
+    if (nextProtocol === 'GT06' && (nextIsAis140 || nextHasNavic)) {
+      return res.status(400).json({
+        error: 'GT06 protocol (TCP :5023) cannot enable AIS-140 Dual-IP or IRNSS/NavIC.',
+      });
+    }
+    const nextSos = b.sosCount !== undefined ? b.sosCount : dev.sosCount;
+    if (nextProtocol === 'AIS140' && nextSos < 1) {
+      return res.status(400).json({ error: 'AIS-140 / NavIC devices require at least 1 SOS panic button.' });
+    }
+    const nextPrimarySim = b.simNumber !== undefined ? b.simNumber : dev.simNumber;
+    const nextPrimaryDigits = nextPrimarySim.replace(/\D/g, '');
+    if (b.simNumber !== undefined && hasSimConflict(nextPrimaryDigits, { deviceId: dev.id, imei: dev.imei })) {
+      return res.status(409).json({ error: `SIM number ${b.simNumber} is already assigned to another device.` });
+    }
+    const nextSecSim =
+      b.secondarySimNumber !== undefined ? (b.secondarySimNumber || undefined) : dev.secondarySimNumber;
+    const nextSecDigits = nextSecSim ? nextSecSim.replace(/\D/g, '') : '';
+    if (nextSecDigits) {
+      if (nextSecDigits === nextPrimaryDigits) {
+        return res.status(400).json({ error: 'Secondary SIM number must be different from Primary SIM number.' });
+      }
+      if (hasSimConflict(nextSecDigits, { deviceId: dev.id, imei: dev.imei })) {
+        return res.status(409).json({
+          error: `Secondary SIM number ${nextSecSim} is already assigned to another device.`,
+        });
+      }
+    }
+    if (b.iccid) {
+      const iccidUpper = b.iccid.toUpperCase();
+      if (
+        state.devices.some((d) => d.id !== dev.id && (d.iccid || '').toUpperCase() === iccidUpper) ||
+        state.vehicles.some((v) => (v.attributes?.iccid || '').toUpperCase() === iccidUpper)
+      ) {
+        return res.status(409).json({ error: `eSIM ICCID ${iccidUpper} is already assigned to another device.` });
+      }
+    }
+    if (b.vtsNumber) {
+      const vtsUpper = b.vtsNumber.toUpperCase();
+      if (
+        state.devices.some((d) => d.id !== dev.id && (d.vtsNumber || '').toUpperCase() === vtsUpper) ||
+        state.vehicles.some((v) => (v.vtsNumber || '').toUpperCase() === vtsUpper)
+      ) {
+        return res.status(409).json({ error: `VTS Serial ${vtsUpper} is already registered on another device.` });
+      }
+    }
+
+    if (b.tenantId !== undefined) dev.tenantId = b.tenantId;
+    dev.protocol = nextProtocol;
+    dev.isAis140 = nextIsAis140;
+    dev.hasNavic = nextHasNavic;
+    dev.sosCount = nextSos;
+    if (b.deviceModel !== undefined) dev.deviceModel = b.deviceModel;
+    if (b.vtsNumber !== undefined) dev.vtsNumber = b.vtsNumber || undefined;
+    if (b.iccid !== undefined) dev.iccid = b.iccid || undefined;
+    if (b.simNumber !== undefined) dev.simNumber = b.simNumber;
+    if (b.simProvider !== undefined) {
+      dev.simProvider = b.simProvider;
+      if (b.simApn === undefined) {
+        dev.simApn = DEFAULT_APN_BY_PROVIDER[b.simProvider] || dev.simApn;
+      }
+    }
+    if (b.simApn !== undefined) dev.simApn = b.simApn;
+    if (nextSecSim) {
+      dev.secondarySimNumber = nextSecSim;
+      const nextSecProv =
+        b.secondarySimProvider ?? dev.secondarySimProvider ?? (dev.simProvider === 'Jio' ? 'Airtel IoT' : 'Jio');
+      dev.secondarySimProvider = nextSecProv;
+      dev.secondarySimApn =
+        b.secondarySimApn !== undefined
+          ? b.secondarySimApn || DEFAULT_APN_BY_PROVIDER[nextSecProv] || 'jionet'
+          : b.secondarySimProvider !== undefined
+            ? DEFAULT_APN_BY_PROVIDER[nextSecProv] || dev.secondarySimApn
+            : dev.secondarySimApn || DEFAULT_APN_BY_PROVIDER[nextSecProv] || 'jionet';
+    } else if (b.secondarySimNumber === '') {
+      dev.secondarySimNumber = undefined;
+      dev.secondarySimProvider = undefined;
+      dev.secondarySimApn = undefined;
+    }
+    flushStateSave(state);
+    res.json(dev);
+  });
+
+  router.delete('/devices/:id', requireAuth, (req, res) => {
+    if (!Array.isArray(state.devices)) state.devices = [];
+    const dev = state.devices.find((d) => d.id === req.params.id);
+    if (!dev) return res.status(404).json({ error: 'Device not found' });
+    if (!canAccessTenant(req.auth, dev.tenantId, state.tenants)) {
+      return res.status(403).json({ error: 'Access denied for this device.' });
+    }
+    if (dev.status === 'ASSIGNED') {
+      return res.status(409).json({ error: 'Cannot delete a device currently assigned to a vehicle.' });
+    }
+    state.devices = state.devices.filter((d) => d.id !== dev.id);
+    flushStateSave(state);
+    res.json({ ok: true });
   });
 
   // Mobile Push Token Registration (FCM / Capacitor)
@@ -1418,11 +2095,19 @@ export function createApiRouter(io: SocketServer) {
     }
     const socketLive = activeDeviceSockets.has(v.imei);
     const fixAgeSec = Math.max(0, Math.round((Date.now() - new Date(v.lastUpdate).getTime()) / 1000));
-    v.telemetry.geofenceRelative = buildGeofenceRelativeLabel(
-      { lat: v.telemetry.lat, lng: v.telemetry.lng },
-      state.geofences,
-      state.pois
-    ).label;
+    const hasValidFix =
+      Number.isFinite(v.telemetry.lat) &&
+      Number.isFinite(v.telemetry.lng) &&
+      !(Math.abs(v.telemetry.lat) < 0.0001 && Math.abs(v.telemetry.lng) < 0.0001);
+    if (hasValidFix) {
+      const visibleFences = state.geofences.filter((g) => g.tenantId === v.tenantId || g.isPublic);
+      const visiblePois = state.pois.filter((p) => p.tenantId === v.tenantId);
+      v.telemetry.geofenceRelative = buildGeofenceRelativeLabel(
+        { lat: v.telemetry.lat, lng: v.telemetry.lng },
+        visibleFences,
+        visiblePois
+      ).label;
+    }
     res.json({
       ok: true,
       socketConnected: socketLive,
@@ -1450,6 +2135,47 @@ export function createApiRouter(io: SocketServer) {
       const user = state.users.find((u) => u.id === req.auth!.sub);
       if (!user || !verifySecret(otp, user.safetyPinHash)) {
         return res.status(403).json({ error: 'Invalid Safety PIN.' });
+      }
+    }
+
+    if (lock) {
+      const hasValidCoords =
+        Number.isFinite(v.telemetry.lat) &&
+        Number.isFinite(v.telemetry.lng) &&
+        !(Math.abs(v.telemetry.lat) < 0.0001 && Math.abs(v.telemetry.lng) < 0.0001);
+      const fixRefIso = v.lastFixAt || v.telemetry.recordedAt || v.lastUpdate;
+      const fixAgeSec = Math.max(0, Math.round((Date.now() - new Date(fixRefIso).getTime()) / 1000));
+      if (!hasValidCoords) {
+        const log = {
+          id: `cmd-${crypto.randomUUID().slice(0, 12)}`,
+          vehicleId: v.id,
+          regNumber: v.regNumber,
+          command: 'ENGINE_STOP',
+          channel: 'GPRS' as const,
+          status: 'REJECTED' as const,
+          detail: 'Safety Block: Vehicle has no valid GPS lock yet (cannot confirm vehicle is stationary).',
+          createdAt: new Date().toISOString(),
+        };
+        state.commandLogs.unshift(log);
+        if (state.commandLogs.length > 500) state.commandLogs.length = 500;
+        flushStateSave(state);
+        return res.status(409).json({ error: log.detail, log });
+      }
+      if (fixAgeSec > 120) {
+        const log = {
+          id: `cmd-${crypto.randomUUID().slice(0, 12)}`,
+          vehicleId: v.id,
+          regNumber: v.regNumber,
+          command: 'ENGINE_STOP',
+          channel: 'GPRS' as const,
+          status: 'REJECTED' as const,
+          detail: `Safety Block: Last GPS fix is ${fixAgeSec}s old (>120s). Wait for a fresh stationary fix before cutting engine.`,
+          createdAt: new Date().toISOString(),
+        };
+        state.commandLogs.unshift(log);
+        if (state.commandLogs.length > 500) state.commandLogs.length = 500;
+        flushStateSave(state);
+        return res.status(409).json({ error: log.detail, log });
       }
     }
 
@@ -1534,7 +2260,7 @@ export function createApiRouter(io: SocketServer) {
       start: validTime(start, v.safeParking.start),
       end: validTime(end, v.safeParking.end),
     };
-    scheduleSaveState(state);
+    flushStateSave(state);
     emitToTenant(io, v.tenantId, 'vehicle:updated', v);
     res.json({ ok: true, vehicle: v });
   });
@@ -1563,7 +2289,7 @@ export function createApiRouter(io: SocketServer) {
     });
     state.shareLinks.unshift(link);
     if (state.shareLinks.length > 500) state.shareLinks.length = 500;
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(link);
   });
 
@@ -1579,7 +2305,7 @@ export function createApiRouter(io: SocketServer) {
     const accept = req.header('Accept') || '';
     if (accept.includes('text/html') && req.query.format !== 'json') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      return res.send(renderShareMapHtml(v, link.expiresAt));
+      return res.send(renderShareMapHtml(v, link.expiresAt, link.token));
     }
     res.json({
       regNumber: v.regNumber,
@@ -1598,7 +2324,7 @@ export function createApiRouter(io: SocketServer) {
     }
     const dateFilter = typeof req.query.date === 'string' ? req.query.date.trim() : '';
     const points = dateFilter
-      ? v.playbackHistory.filter((p) => p.recordedAt.startsWith(dateFilter))
+      ? v.playbackHistory.filter((p) => getIstDateKey(p.recordedAt) === dateFilter)
       : v.playbackHistory;
     res.json({
       vehicleId: v.id,
@@ -1679,6 +2405,9 @@ export function createApiRouter(io: SocketServer) {
             lng: finalPoints.reduce((s, p) => s + p.lng, 0) / finalPoints.length,
           }
         : b.center || { lat: b.lat ?? 26.9124, lng: b.lng ?? 75.7873 };
+    if (Math.abs(center.lat) < 0.0001 && Math.abs(center.lng) < 0.0001) {
+      return res.status(400).json({ error: 'Valid non-zero latitude and longitude coordinates are required.' });
+    }
 
     const fence: Geofence = {
       id: `gf-${crypto.randomUUID().slice(0, 8)}`,
@@ -1701,8 +2430,18 @@ export function createApiRouter(io: SocketServer) {
       assignedVehicleCount: scopedVehicleCount,
     };
     state.geofences.unshift(fence);
-    scheduleSaveState(state);
-    res.status(201).json(fence);
+    flushStateSave(state);
+    const scopedVehs = state.vehicles.filter((v) => allowed.has(v.tenantId));
+    const insideRegs = scopedVehs
+      .filter(
+        (v) =>
+          Number.isFinite(v.telemetry.lat) &&
+          Number.isFinite(v.telemetry.lng) &&
+          !(Math.abs(v.telemetry.lat) < 0.0001 && Math.abs(v.telemetry.lng) < 0.0001) &&
+          isInsideGeofence({ lat: v.telemetry.lat, lng: v.telemetry.lng }, fence)
+      )
+      .map((v) => v.regNumber);
+    res.status(201).json({ ...fence, insideVehicleCount: insideRegs.length, insideVehicleRegs: insideRegs });
   });
 
   router.patch('/geofences/:id', requireAuth, async (req, res) => {
@@ -1734,6 +2473,16 @@ export function createApiRouter(io: SocketServer) {
         nextPoints = snappedRoute;
       }
     }
+    const nextCenter =
+      nextShape !== 'CIRCLE' && nextPoints.length > 0
+        ? {
+            lat: nextPoints.reduce((s, p) => s + p.lat, 0) / nextPoints.length,
+            lng: nextPoints.reduce((s, p) => s + p.lng, 0) / nextPoints.length,
+          }
+        : b.center ?? gf.center;
+    if (Math.abs(nextCenter.lat) < 0.0001 && Math.abs(nextCenter.lng) < 0.0001) {
+      return res.status(400).json({ error: 'Valid non-zero latitude and longitude coordinates are required.' });
+    }
     if (b.name !== undefined) {
       gf.name = b.name;
       gf.badge = b.name.slice(0, 2).toUpperCase();
@@ -1744,22 +2493,26 @@ export function createApiRouter(io: SocketServer) {
     gf.shape = nextShape;
     gf.points = nextShape === 'CIRCLE' ? [] : nextPoints;
     gf.radiusM = nextShape === 'CIRCLE' ? nextRadius : 0;
-    if (nextShape !== 'CIRCLE' && nextPoints.length > 0) {
-      gf.center = {
-        lat: nextPoints.reduce((s, p) => s + p.lat, 0) / nextPoints.length,
-        lng: nextPoints.reduce((s, p) => s + p.lng, 0) / nextPoints.length,
-      };
-    } else if (b.center) {
-      gf.center = b.center;
-    }
+    gf.center = nextCenter;
     if (b.toleranceM !== undefined) gf.toleranceM = b.toleranceM;
     if (b.speedLimitKmph !== undefined) gf.speedLimitKmph = b.speedLimitKmph === null ? undefined : b.speedLimitKmph;
     if (b.transitTimeDays !== undefined) gf.transitTimeDays = b.transitTimeDays;
     if (b.isPublic !== undefined) gf.isPublic = b.isPublic;
     if (b.color !== undefined) gf.color = b.color;
     if (b.address !== undefined) gf.address = b.address;
-    scheduleSaveState(state);
-    res.json(gf);
+    flushStateSave(state);
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const scopedVehs = state.vehicles.filter((v) => allowed.has(v.tenantId));
+    const insideRegs = scopedVehs
+      .filter(
+        (v) =>
+          Number.isFinite(v.telemetry.lat) &&
+          Number.isFinite(v.telemetry.lng) &&
+          !(Math.abs(v.telemetry.lat) < 0.0001 && Math.abs(v.telemetry.lng) < 0.0001) &&
+          isInsideGeofence({ lat: v.telemetry.lat, lng: v.telemetry.lng }, gf)
+      )
+      .map((v) => v.regNumber);
+    res.json({ ...gf, assignedVehicleCount: scopedVehs.length, insideVehicleCount: insideRegs.length, insideVehicleRegs: insideRegs });
   });
 
   router.post('/geofences/import-kml', requireAuth, (req, res) => {
@@ -1773,7 +2526,12 @@ export function createApiRouter(io: SocketServer) {
     }
     const { name, kmlText, category } = parsed.data;
     const points = parseKmlCoordinates(kmlText).filter(
-      (p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180
+      (p) =>
+        Number.isFinite(p.lat) &&
+        Number.isFinite(p.lng) &&
+        Math.abs(p.lat) <= 90 &&
+        Math.abs(p.lng) <= 180 &&
+        !(Math.abs(p.lat) < 0.0001 && Math.abs(p.lng) < 0.0001)
     );
     if (points.length < 3 || points.length > 500) {
       return res.status(400).json({ error: 'Valid KML <coordinates> with 3–500 bounded points required.' });
@@ -1782,6 +2540,9 @@ export function createApiRouter(io: SocketServer) {
       lat: points.reduce((s, p) => s + p.lat, 0) / points.length,
       lng: points.reduce((s, p) => s + p.lng, 0) / points.length,
     };
+    if (Math.abs(center.lat) < 0.0001 && Math.abs(center.lng) < 0.0001) {
+      return res.status(400).json({ error: 'Valid non-zero KML polygon coordinates are required.' });
+    }
     const fence: Geofence = {
       id: `gf-kml-${crypto.randomUUID().slice(0, 8)}`,
       tenantId: req.auth!.tenantId || 't-root',
@@ -1802,8 +2563,13 @@ export function createApiRouter(io: SocketServer) {
       assignedVehicleCount: 0,
     };
     state.geofences.unshift(fence);
-    scheduleSaveState(state);
-    res.status(201).json(fence);
+    flushStateSave(state);
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const scopedVehs = state.vehicles.filter((v) => allowed.has(v.tenantId));
+    const insideRegs = scopedVehs
+      .filter((v) => isInsideGeofence({ lat: v.telemetry.lat, lng: v.telemetry.lng }, fence))
+      .map((v) => v.regNumber);
+    res.status(201).json({ ...fence, assignedVehicleCount: scopedVehs.length, insideVehicleCount: insideRegs.length, insideVehicleRegs: insideRegs });
   });
 
   router.delete('/geofences/:id', requireAuth, (req, res) => {
@@ -1813,7 +2579,7 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Access denied for this geofence.' });
     }
     state.geofences = state.geofences.filter((g) => g.id !== req.params.id);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true });
   });
 
@@ -1828,6 +2594,9 @@ export function createApiRouter(io: SocketServer) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid POI payload' });
     }
     const b = parsed.data;
+    if (Math.abs(b.lat) < 0.0001 && Math.abs(b.lng) < 0.0001) {
+      return res.status(400).json({ error: 'Valid non-zero latitude and longitude coordinates are required.' });
+    }
     const poi = {
       id: `poi-${crypto.randomUUID().slice(0, 8)}`,
       tenantId: req.auth!.tenantId || 't-root',
@@ -1840,7 +2609,7 @@ export function createApiRouter(io: SocketServer) {
       visitsToday: 0,
     };
     state.pois.unshift(poi);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(poi);
   });
 
@@ -1859,8 +2628,13 @@ export function createApiRouter(io: SocketServer) {
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid POI update' });
     }
+    const nextLat = parsed.data.lat ?? poi.lat;
+    const nextLng = parsed.data.lng ?? poi.lng;
+    if (Math.abs(nextLat) < 0.0001 && Math.abs(nextLng) < 0.0001) {
+      return res.status(400).json({ error: 'Valid non-zero latitude and longitude coordinates are required.' });
+    }
     Object.assign(poi, parsed.data);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json(poi);
   });
 
@@ -1871,7 +2645,7 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Access denied for this POI.' });
     }
     state.pois = state.pois.filter((p) => p.id !== req.params.id);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true });
   });
 
@@ -2163,6 +2937,9 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Target account is outside your tenant hierarchy.' });
     }
     if (from.id === to.id) return res.status(400).json({ error: 'Cannot transfer coins to the same account.' });
+    if (to.status === 'SUSPENDED') {
+      return res.status(409).json({ error: `Cannot transfer coins to suspended account "${to.name}". Activate it first.` });
+    }
     if (from.coinBalance < amount) return res.status(400).json({ error: 'Insufficient coin balance.' });
 
     const nowIso = new Date().toISOString();
@@ -2191,7 +2968,9 @@ export function createApiRouter(io: SocketServer) {
     };
     state.coinTransactions.unshift(txIn, txOut);
     flushStateSave(state);
-    res.status(201).json({ ok: true, from, to, tx: txOut, txIn });
+    const enrichedFrom = enrichTenantsWithLiveStats([from], state.tenants, state.vehicles)[0];
+    const enrichedTo = enrichTenantsWithLiveStats([to], state.tenants, state.vehicles)[0];
+    res.status(201).json({ ok: true, from: enrichedFrom, to: enrichedTo, tx: txOut, txIn });
   });
 
   router.post('/wallet/recharge', requireAuth, requireAuthority('COIN_BANKING_AUTHORITY'), (req, res) => {
@@ -2222,6 +3001,14 @@ export function createApiRouter(io: SocketServer) {
   });
 
   router.post('/invoices', requireAuth, (req, res) => {
+    const auths = req.auth?.authorities || [];
+    const canBill =
+      auths.includes('ALL_AUTHORITIES') ||
+      auths.includes('COIN_BANKING_AUTHORITY') ||
+      auths.includes('SUPPORT_BILLING_AUTHORITY');
+    if (!canBill) {
+      return res.status(403).json({ error: 'Missing required billing authority to generate invoices.' });
+    }
     const parsed = InvoiceSchema.safeParse({
       ...req.body,
       subtotalInr: Number(req.body?.subtotalInr),
@@ -2235,29 +3022,54 @@ export function createApiRouter(io: SocketServer) {
     if (!canAccessTenant(req.auth, ownerTenantId, state.tenants)) {
       return res.status(403).json({ error: 'Access denied for target tenant.' });
     }
-    const gstInr = Math.round((b.subtotalInr * b.gstPct) / 100);
+    if ((b.status === 'PAID' || b.status === 'PARTIAL') && b.paymentMode === 'PENDING') {
+      return res.status(400).json({ error: `Select a payment mode (UPI, NEFT, Card, or Cash) for ${b.status} invoices.` });
+    }
+    const resolvedMode = b.status === 'PENDING' ? ('PENDING' as const) : b.paymentMode;
+    const subtotalInr = Number(b.subtotalInr.toFixed(2));
+    const gstInr = Number(((subtotalInr * b.gstPct) / 100).toFixed(2));
+    const totalInr = Number((subtotalInr + gstInr).toFixed(2));
+
+    const year = new Date().getUTCFullYear();
+    let invoiceNumber = `VT-${year}-${crypto.randomInt(1000, 9999)}`;
+    for (let attempt = 0; attempt < 20 && state.invoices.some((x) => x.invoiceNumber === invoiceNumber); attempt++) {
+      invoiceNumber = `VT-${year}-${crypto.randomInt(1000, 9999)}`;
+    }
+    const matchedTenant = state.tenants.find(
+      (t) => (b.tenantId && t.id === b.tenantId) || t.name.toLowerCase() === b.tenantName.toLowerCase()
+    );
     const inv = {
       id: `inv-${crypto.randomUUID().slice(0, 8)}`,
-      invoiceNumber: `VT-${new Date().getUTCFullYear()}-${crypto.randomInt(1000, 9999)}`,
+      invoiceNumber,
       tenantId: ownerTenantId,
       tenantName: b.tenantName,
       targetType: b.targetType,
       targetRef: b.targetRef,
-      subtotalInr: b.subtotalInr,
+      subtotalInr,
       gstPct: b.gstPct,
       gstInr,
-      totalInr: b.subtotalInr + gstInr,
-      paymentMode: b.paymentMode,
+      totalInr,
+      gstMode: b.gstMode,
+      buyerGstin: b.buyerGstin || matchedTenant?.gstin || undefined,
+      paymentMode: resolvedMode,
       status: b.status,
       dueDate: b.dueDate || getIstDateKey(new Date(Date.now() + 7 * 86400 * 1000).toISOString()),
       createdAt: new Date().toISOString(),
     };
     state.invoices.unshift(inv);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(inv);
   });
 
   router.patch('/invoices/:id', requireAuth, (req, res) => {
+    const auths = req.auth?.authorities || [];
+    const canBill =
+      auths.includes('ALL_AUTHORITIES') ||
+      auths.includes('COIN_BANKING_AUTHORITY') ||
+      auths.includes('SUPPORT_BILLING_AUTHORITY');
+    if (!canBill) {
+      return res.status(403).json({ error: 'Missing required billing authority to update invoices.' });
+    }
     const inv = state.invoices.find((i) => i.id === req.params.id);
     if (!inv) return res.status(404).json({ error: 'Invoice not found' });
     if (!canAccessTenant(req.auth, inv.tenantId, state.tenants)) {
@@ -2268,12 +3080,48 @@ export function createApiRouter(io: SocketServer) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid invoice update.' });
     }
     inv.status = parsed.data.status;
-    if (parsed.data.paymentMode) inv.paymentMode = parsed.data.paymentMode;
-    scheduleSaveState(state);
+    if (inv.status === 'PENDING') {
+      inv.paymentMode = 'PENDING';
+    } else if (parsed.data.paymentMode && parsed.data.paymentMode !== 'PENDING') {
+      inv.paymentMode = parsed.data.paymentMode;
+    } else if (inv.paymentMode === 'PENDING') {
+      inv.paymentMode = 'RAZORPAY_UPI';
+    }
+    flushStateSave(state);
     res.json(inv);
   });
 
-  // ---------------- Create Transporter / Client Tenant (with Login User) ----------------
+  router.delete('/invoices/:id', requireAuth, (req, res) => {
+    const auths = req.auth?.authorities || [];
+    const canBill =
+      auths.includes('ALL_AUTHORITIES') ||
+      auths.includes('COIN_BANKING_AUTHORITY') ||
+      auths.includes('SUPPORT_BILLING_AUTHORITY');
+    if (!canBill) {
+      return res.status(403).json({ error: 'Missing required billing authority to delete invoices.' });
+    }
+    const inv = state.invoices.find((i) => i.id === req.params.id);
+    if (!inv) return res.status(404).json({ error: 'Invoice not found' });
+    if (!canAccessTenant(req.auth, inv.tenantId, state.tenants)) {
+      return res.status(403).json({ error: 'Access denied for this invoice.' });
+    }
+    if (inv.status === 'PAID') {
+      return res.status(409).json({
+        error: `Paid invoice ${inv.invoiceNumber} cannot be deleted for GST audit compliance. Mark it unpaid first if issued in error.`,
+      });
+    }
+    state.invoices = state.invoices.filter((i) => i.id !== inv.id);
+    flushStateSave(state);
+    res.json({ ok: true });
+  });
+
+  // ---------------- Multi-Tier Tenants (Resellers, Dealers, Clients) ----------------
+  router.get('/tenants', requireAuth, (req, res) => {
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const scoped = state.tenants.filter((t) => allowed.has(t.id));
+    res.json({ tenants: enrichTenantsWithLiveStats(scoped, state.tenants, state.vehicles) });
+  });
+
   router.post('/tenants', requireAuth, (req, res) => {
     const auths = req.auth?.authorities || [];
     const canCreate =
@@ -2299,6 +3147,9 @@ export function createApiRouter(io: SocketServer) {
     if (b.subscriptionDueDate < b.subscriptionStartDate) {
       return res.status(400).json({ error: 'Subscription due date cannot be earlier than start date.' });
     }
+    if (b.subscriptionExtendDate && b.subscriptionExtendDate < b.subscriptionDueDate) {
+      return res.status(400).json({ error: 'Subscription extend date cannot be earlier than due date.' });
+    }
     const loginEmail = (b.email || (b.username.includes('@') ? b.username : `${b.username}@vandetrack.local`)).toLowerCase();
     if (state.users.some((u) => u.email.toLowerCase() === loginEmail)) {
       return res.status(409).json({ error: `Account with login "${loginEmail}" already exists.` });
@@ -2307,18 +3158,42 @@ export function createApiRouter(io: SocketServer) {
       return res.status(409).json({ error: `Transporter username "${b.username}" already exists.` });
     }
 
+    let parentId: string | null = req.auth!.tenantId || state.tenants[0]?.id || null;
+    if (b.parentId) {
+      const parentObj = state.tenants.find((t) => t.id === b.parentId);
+      if (!parentObj) {
+        return res.status(404).json({ error: 'Selected parent organization not found.' });
+      }
+      if (!canAccessTenant(req.auth, parentObj.id, state.tenants)) {
+        return res.status(403).json({ error: 'Access denied for selected parent organization.' });
+      }
+      parentId = parentObj.id;
+    }
+
     const nowIso = new Date().toISOString();
     const tenantId = `t-${crypto.randomUUID().slice(0, 8)}`;
-    const parentId = req.auth!.tenantId || state.tenants[0]?.id || null;
+    const cleanPhone = b.phone ? normalizeIndianPhone(b.phone) || '' : '';
+    const baseDomainSlug = b.username.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/^-+|-+$/g, '') || tenantId;
+    let resolvedDomain =
+      b.customDomain && b.customDomain.trim().length > 0
+        ? b.customDomain.trim().toLowerCase()
+        : `${baseDomainSlug}.vandetrack.com`;
+    if (state.tenants.some((t) => t.customDomain.toLowerCase() === resolvedDomain)) {
+      if (b.customDomain && b.customDomain.trim().length > 0) {
+        return res.status(409).json({ error: `Custom domain "${resolvedDomain}" is already in use.` });
+      }
+      resolvedDomain = `${baseDomainSlug}-${tenantId.slice(-4)}.vandetrack.com`;
+    }
     const tenant = {
       id: tenantId,
       parentId,
       name: b.companyName,
       type: b.type,
-      customDomain: `${b.username.toLowerCase().replace(/[^a-z0-9-]/g, '')}.vandetrack.com`,
+      customDomain: resolvedDomain,
+      gstin: b.gstin || undefined,
       city: b.city || '',
       state: b.state || '',
-      phone: b.phone || '',
+      phone: cleanPhone,
       email: loginEmail,
       coinBalance: 0,
       alertWalletInr: 0,
@@ -2346,32 +3221,31 @@ export function createApiRouter(io: SocketServer) {
       inactiveAfterExpiry: b.inactiveAfterExpiry,
       createdAt: nowIso,
     };
-    const defaultClientAuths = ['USER_VEHICLE_LOCK_AUTHORITY', 'PARKED_SCHEDULAR_AUTHORITY', 'WEB_NOTIFICATIONS_AUTHORITY'];
-    const safeAllowedAuths = new Set([
-      'USER_VEHICLE_LOCK_AUTHORITY',
-      'VEHICLE_LOCK_PASSWORD_AUTHORITY',
-      'PARKED_SCHEDULAR_AUTHORITY',
-      'WEB_NOTIFICATIONS_AUTHORITY',
-      'KML_UPLOAD_AUTHORITY',
-      'AIS140_CERT_AUTHORITY',
-      'COIN_BANKING_AUTHORITY',
-      'CLIENT_THEME_CHANGE_AUTHORITY',
-      'SUPPORT_BILLING_AUTHORITY',
-      'SMS_AUTHORITY',
-      'WHATSAPP_AUTHORITY',
-    ]);
-    // Non-root callers can only grant authorities they themselves hold
+    const assignedRoleId =
+      b.type === 'MASTER_RESELLER' || b.type === 'DEALER' || b.type === 'RESELLER' || b.type === 'SUB_DEALER'
+        ? 'role-dealer'
+        : b.type === 'PERSONAL'
+          ? 'role-personal'
+          : 'role-fleet';
+    const roleDef = state.roles.find((r) => r.id === assignedRoleId);
+    const defaultRoleAuths =
+      roleDef && roleDef.authorities.length > 0
+        ? roleDef.authorities.filter((a) => a !== 'ALL_AUTHORITIES')
+        : ['USER_VEHICLE_LOCK_AUTHORITY', 'PARKED_SCHEDULAR_AUTHORITY', 'WEB_NOTIFICATIONS_AUTHORITY'];
+    // Non-root callers can only grant authorities they themselves hold (zero privilege escalation!)
     const callerAuths = new Set(req.auth?.authorities || []);
     const isRootCaller = callerAuths.has('ALL_AUTHORITIES');
-    const requestedAuths = (b.authorities && b.authorities.length > 0 ? b.authorities : defaultClientAuths).filter(
-      (a) => safeAllowedAuths.has(a) && (isRootCaller || callerAuths.has(a))
+    const knownCodes = new Set(AUTHORITY_CATALOG.map((c) => c.code));
+    const sourceAuths = b.authorities && b.authorities.length > 0 ? b.authorities : defaultRoleAuths;
+    const requestedAuths = sourceAuths.filter(
+      (a) => a !== 'ALL_AUTHORITIES' && knownCodes.has(a) && (isRootCaller || callerAuths.has(a))
     );
     const user = {
       id: `usr-${crypto.randomUUID().slice(0, 8)}`,
       tenantId,
       email: loginEmail,
       name: b.contactName || b.companyName,
-      roleId: b.type === 'DEALER' || b.type === 'RESELLER' ? 'role-transporter' : 'role-user',
+      roleId: assignedRoleId,
       authorities: requestedAuths,
       passwordHash: hashSecret(b.password),
       safetyPinHash: hashSecret(config.defaultSafetyPin),
@@ -2379,8 +3253,140 @@ export function createApiRouter(io: SocketServer) {
     };
     state.tenants.push(tenant);
     state.users.push(user);
-    scheduleSaveState(state);
-    res.status(201).json({ tenant, user: getSafeUser(user) });
+    flushStateSave(state);
+    const enrichedTenant = enrichTenantsWithLiveStats([tenant], state.tenants, state.vehicles)[0];
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const rolesLive = enrichRolesWithLiveUsers(
+      state.roles,
+      state.users.filter((u) => allowed.has(u.tenantId))
+    );
+    res.status(201).json({ tenant: enrichedTenant, user: getSafeUser(user), roles: rolesLive });
+  });
+
+  router.patch('/tenants/:id', requireAuth, (req, res) => {
+    const auths = req.auth?.authorities || [];
+    const canEdit =
+      auths.includes('ALL_AUTHORITIES') ||
+      auths.includes('COIN_BANKING_AUTHORITY') ||
+      auths.includes('SUPPORT_BILLING_AUTHORITY');
+    if (!canEdit) {
+      return res.status(403).json({ error: 'You do not have permission to edit organizations.' });
+    }
+    const t = state.tenants.find((x) => x.id === req.params.id);
+    if (!t) return res.status(404).json({ error: 'Organization not found.' });
+    if (!canAccessTenant(req.auth, t.id, state.tenants)) {
+      return res.status(403).json({ error: 'Access denied for this organization.' });
+    }
+    const parsed = UpdateTenantSchema.safeParse({
+      ...req.body,
+      dataRestrictionDays:
+        req.body?.dataRestrictionDays !== undefined ? Number(req.body.dataRestrictionDays) : undefined,
+      nearestPoiRadiusM:
+        req.body?.nearestPoiRadiusM !== undefined ? Number(req.body.nearestPoiRadiusM) : undefined,
+      minAddressDistanceM:
+        req.body?.minAddressDistanceM !== undefined ? Number(req.body.minAddressDistanceM) : undefined,
+    });
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid organization update.' });
+    }
+    const b = parsed.data;
+    const isRootTenant = t.id === 't-root' || t.type === 'SUPER_ADMIN';
+    if (isRootTenant && b.status === 'SUSPENDED') {
+      return res.status(400).json({ error: 'Root Super Admin organization cannot be suspended.' });
+    }
+    if (isRootTenant && b.type && b.type !== 'SUPER_ADMIN') {
+      return res.status(400).json({ error: 'Root organization type cannot be changed from SUPER_ADMIN.' });
+    }
+    if (!isRootTenant && b.type === 'SUPER_ADMIN') {
+      return res.status(400).json({ error: 'Only the root organization may hold SUPER_ADMIN type.' });
+    }
+    if (b.parentId !== undefined) {
+      if (isRootTenant && b.parentId !== null) {
+        return res.status(400).json({ error: 'Root organization cannot be placed under a parent.' });
+      }
+      if (b.parentId) {
+        const parentObj = state.tenants.find((x) => x.id === b.parentId);
+        if (!parentObj) return res.status(404).json({ error: 'Parent organization not found.' });
+        if (!canAccessTenant(req.auth, parentObj.id, state.tenants)) {
+          return res.status(403).json({ error: 'Access denied for selected parent organization.' });
+        }
+        if (wouldCreateTenantCycle(t.id, parentObj.id, state.tenants)) {
+          return res.status(400).json({ error: 'Invalid hierarchy: an organization cannot report to itself or its descendant.' });
+        }
+        t.parentId = parentObj.id;
+      }
+    }
+    const nextStart = b.subscriptionStartDate ?? t.subscriptionStartDate;
+    const nextDue = b.subscriptionDueDate ?? t.subscriptionDueDate;
+    if (nextStart && nextDue && nextDue < nextStart) {
+      return res.status(400).json({ error: 'Subscription due date cannot be earlier than start date.' });
+    }
+
+    if (b.name !== undefined) t.name = b.name;
+    if (b.type !== undefined) t.type = b.type;
+    if (b.customDomain !== undefined) t.customDomain = b.customDomain.toLowerCase();
+    if (b.gstin !== undefined) t.gstin = b.gstin || undefined;
+    if (b.city !== undefined) t.city = b.city;
+    if (b.state !== undefined) t.state = b.state;
+    if (b.phone !== undefined) t.phone = b.phone ? normalizeIndianPhone(b.phone) || '' : '';
+    if (b.email !== undefined) t.email = b.email.toLowerCase();
+    if (b.dataRestrictionDays !== undefined) t.dataRestrictionDays = b.dataRestrictionDays;
+    if (b.nearestPoiRadiusM !== undefined) t.nearestPoiRadiusM = b.nearestPoiRadiusM;
+    if (b.minAddressDistanceM !== undefined) t.minAddressDistanceM = b.minAddressDistanceM;
+    if (b.status !== undefined) t.status = b.status;
+    if (b.subscriptionStartDate !== undefined) t.subscriptionStartDate = b.subscriptionStartDate;
+    if (b.subscriptionDueDate !== undefined) t.subscriptionDueDate = b.subscriptionDueDate;
+
+    flushStateSave(state);
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const scoped = state.tenants.filter((x) => allowed.has(x.id));
+    const enrichedAll = enrichTenantsWithLiveStats(scoped, state.tenants, state.vehicles);
+    const enriched = enrichedAll.find((x) => x.id === t.id) || t;
+    res.json({ tenant: enriched, tenants: enrichedAll });
+  });
+
+  router.delete('/tenants/:id', requireAuth, (req, res) => {
+    const auths = req.auth?.authorities || [];
+    const canDelete = auths.includes('ALL_AUTHORITIES') || auths.includes('SUPPORT_BILLING_AUTHORITY');
+    if (!canDelete) {
+      return res.status(403).json({ error: 'You do not have permission to delete organizations.' });
+    }
+    const t = state.tenants.find((x) => x.id === req.params.id);
+    if (!t) return res.status(404).json({ error: 'Organization not found.' });
+    if (!canAccessTenant(req.auth, t.id, state.tenants)) {
+      return res.status(403).json({ error: 'Access denied for this organization.' });
+    }
+    if (t.id === 't-root' || t.type === 'SUPER_ADMIN') {
+      return res.status(409).json({ error: 'Root Super Admin organization cannot be deleted.' });
+    }
+    if (t.id === req.auth?.tenantId) {
+      return res.status(409).json({ error: 'You cannot delete your own active organization.' });
+    }
+    const childCount = state.tenants.filter((c) => c.parentId === t.id).length;
+    if (childCount > 0) {
+      return res.status(409).json({
+        error: `Cannot delete "${t.name}" while ${childCount} child organization(s) report to it. Reassign or remove them first.`,
+      });
+    }
+    const vehCount = state.vehicles.filter((v) => v.tenantId === t.id).length;
+    if (vehCount > 0) {
+      return res.status(409).json({
+        error: `Cannot delete "${t.name}" while ${vehCount} vehicle(s) are assigned to it. Transfer or remove vehicles first.`,
+      });
+    }
+    state.tenants = state.tenants.filter((x) => x.id !== t.id);
+    state.users = state.users.filter((u) => u.tenantId !== t.id);
+    flushStateSave(state);
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const scoped = state.tenants.filter((x) => allowed.has(x.id));
+    res.json({
+      ok: true,
+      tenants: enrichTenantsWithLiveStats(scoped, state.tenants, state.vehicles),
+      roles: enrichRolesWithLiveUsers(
+        state.roles,
+        state.users.filter((u) => allowed.has(u.tenantId))
+      ),
+    });
   });
 
   router.patch('/tenants/:id/theme', requireAuth, requireAuthority('CLIENT_THEME_CHANGE_AUTHORITY'), (req, res) => {
@@ -2418,7 +3424,7 @@ export function createApiRouter(io: SocketServer) {
       tenantId: matchedVeh?.tenantId || req.auth!.tenantId || 't-root',
       vehicleReg: regNorm,
       technicianName: b.technicianName || 'Unassigned',
-      technicianPhone: b.technicianPhone || '',
+      technicianPhone: b.technicianPhone ? normalizeIndianPhone(b.technicianPhone) || '' : '',
       jobType: b.jobType,
       status: 'PENDING' as const,
       notes: b.notes || '',
@@ -2426,7 +3432,7 @@ export function createApiRouter(io: SocketServer) {
       scheduledAt: b.scheduledAt || getIstDateKey(),
     };
     state.jobSheets.unshift(job);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(job);
   });
 
@@ -2440,8 +3446,14 @@ export function createApiRouter(io: SocketServer) {
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid JobSheet update.' });
     }
-    Object.assign(job, parsed.data);
-    scheduleSaveState(state);
+    const upd = parsed.data;
+    Object.assign(job, {
+      ...upd,
+      ...(upd.technicianPhone !== undefined
+        ? { technicianPhone: upd.technicianPhone ? normalizeIndianPhone(upd.technicianPhone) || '' : '' }
+        : {}),
+    });
+    flushStateSave(state);
     res.json(job);
   });
 
@@ -2452,7 +3464,7 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Access denied for this JobSheet.' });
     }
     state.jobSheets = state.jobSheets.filter((j) => j.id !== req.params.id);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true });
   });
 
@@ -2470,10 +3482,15 @@ export function createApiRouter(io: SocketServer) {
     if (matchedVeh && !canAccessTenant(req.auth, matchedVeh.tenantId, state.tenants)) {
       return res.status(403).json({ error: 'Access denied for this vehicle.' });
     }
+    const yr = new Date().getUTCFullYear();
+    let certificateNo = `VT-AIS140-${yr}-${crypto.randomInt(10000, 99999)}`;
+    for (let k = 0; k < 20 && state.fitmentCertificates.some((c) => c.certificateNo === certificateNo); k++) {
+      certificateNo = `VT-AIS140-${yr}-${crypto.randomInt(10000, 99999)}`;
+    }
     const cert = {
       id: `fc-${crypto.randomUUID().slice(0, 8)}`,
       tenantId: matchedVeh?.tenantId || req.auth!.tenantId || 't-root',
-      certificateNo: `VT-AIS140-${new Date().getUTCFullYear()}-${crypto.randomInt(10000, 99999)}`,
+      certificateNo,
       vehicleReg: regNorm,
       vehicleCategory: b.vehicleCategory || 'Commercial Goods Vehicle',
       chassisNumber: (b.chassisNumber || '').toUpperCase(),
@@ -2494,8 +3511,20 @@ export function createApiRouter(io: SocketServer) {
       ...(b.fitmentImages && b.fitmentImages.length > 0 ? { fitmentImages: b.fitmentImages } : {}),
     };
     state.fitmentCertificates.unshift(cert);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(cert);
+  });
+
+  router.delete('/fitment-certs/:id', requireAuth, (req, res) => {
+    const cert = state.fitmentCertificates.find((c) => c.id === req.params.id);
+    if (!cert) return res.status(404).json({ error: 'Fitment certificate not found' });
+    const isRoot = (req.auth?.authorities || []).includes('ALL_AUTHORITIES');
+    if (cert.tenantId ? !canAccessTenant(req.auth, cert.tenantId, state.tenants) : !isRoot) {
+      return res.status(403).json({ error: 'Access denied for this certificate.' });
+    }
+    state.fitmentCertificates = state.fitmentCertificates.filter((c) => c.id !== cert.id);
+    flushStateSave(state);
+    res.json({ ok: true });
   });
 
   // ---------------- CRM Calling Desk, Tickets, Enquiries & Announcements ----------------
@@ -2531,10 +3560,14 @@ export function createApiRouter(io: SocketServer) {
     const ownerTenantId = req.auth!.tenantId || 't-root';
     const ownerName =
       b.tenantName || state.tenants.find((t) => t.id === ownerTenantId)?.name || 'VandeTrack HQ';
+    let ticketNo = `TKT-${crypto.randomInt(3000, 9999)}`;
+    for (let k = 0; k < 20 && state.tickets.some((t) => t.ticketNo === ticketNo); k++) {
+      ticketNo = `TKT-${crypto.randomInt(3000, 9999)}`;
+    }
     const tkt = {
       id: `tkt-${crypto.randomUUID().slice(0, 8)}`,
       tenantId: ownerTenantId,
-      ticketNo: `TKT-${crypto.randomInt(3000, 9999)}`,
+      ticketNo,
       tenantName: ownerName,
       vehicleReg: b.vehicleReg ? b.vehicleReg.toUpperCase() : undefined,
       ticketType: b.ticketType,
@@ -2544,7 +3577,7 @@ export function createApiRouter(io: SocketServer) {
       createdAt: new Date().toISOString(),
     };
     state.tickets.unshift(tkt);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(tkt);
   });
 
@@ -2570,7 +3603,7 @@ export function createApiRouter(io: SocketServer) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid ticket status.' });
     }
     tkt.status = parsed.data.status;
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json(tkt);
   });
 
@@ -2582,7 +3615,7 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Access denied for this ticket.' });
     }
     state.tickets = state.tickets.filter((t) => t.id !== req.params.id);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true });
   });
 
@@ -2607,7 +3640,7 @@ export function createApiRouter(io: SocketServer) {
       createdAt: new Date().toISOString(),
     };
     state.announcements.unshift(ann);
-    scheduleSaveState(state);
+    flushStateSave(state);
     io.emit('announcement:new', ann);
     res.status(201).json(ann);
   });
@@ -2616,8 +3649,150 @@ export function createApiRouter(io: SocketServer) {
     const before = state.announcements.length;
     state.announcements = state.announcements.filter((a) => a.id !== req.params.id);
     if (state.announcements.length === before) return res.status(404).json({ error: 'Announcement not found' });
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true });
+  });
+
+  // ---------------- RBAC Roles, Permissions Matrix & User Role Assignment ----------------
+  router.get('/roles', requireAuth, (req, res) => {
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const scopedUsers = state.users.filter((u) => allowed.has(u.tenantId));
+    res.json({
+      roles: enrichRolesWithLiveUsers(state.roles, scopedUsers),
+      authorityCatalog: AUTHORITY_CATALOG,
+    });
+  });
+
+  router.post('/roles', requireAuth, requireAuthority('ALL_AUTHORITIES'), (req, res) => {
+    const parsed = CreateRoleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid role payload.' });
+    }
+    const b = parsed.data;
+    if (state.roles.some((r) => r.name.toLowerCase() === b.name.toLowerCase())) {
+      return res.status(409).json({ error: `Role "${b.name}" already exists.` });
+    }
+    const unknownAuths = b.authorities.filter((a) => !VALID_AUTHORITY_CODES.has(a));
+    if (unknownAuths.length > 0) {
+      return res.status(400).json({ error: `Unknown authority code(s): ${unknownAuths.join(', ')}` });
+    }
+    const cleanAuths = Array.from(new Set(b.authorities));
+    if (b.scope !== 'ADMIN' && cleanAuths.includes('ALL_AUTHORITIES')) {
+      return res.status(400).json({ error: 'ALL_AUTHORITIES can only be assigned to ADMIN scope roles.' });
+    }
+    const role = {
+      id: `role-${crypto.randomUUID().slice(0, 8)}`,
+      name: b.name,
+      scope: b.scope,
+      description: b.description || '',
+      isSystem: false,
+      userCount: 0,
+      authorities: cleanAuths,
+    };
+    state.roles.push(role);
+    flushStateSave(state);
+    res.status(201).json(role);
+  });
+
+  router.patch('/roles/:id', requireAuth, requireAuthority('ALL_AUTHORITIES'), (req, res) => {
+    const role = state.roles.find((r) => r.id === req.params.id);
+    if (!role) return res.status(404).json({ error: 'Role not found.' });
+    const parsed = UpdateRoleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid role update.' });
+    }
+    const b = parsed.data;
+    if (b.name && b.name.toLowerCase() !== role.name.toLowerCase()) {
+      if (state.roles.some((r) => r.id !== role.id && r.name.toLowerCase() === b.name!.toLowerCase())) {
+        return res.status(409).json({ error: `Role "${b.name}" already exists.` });
+      }
+      role.name = b.name;
+    }
+    if (b.scope) {
+      if (role.id === 'role-admin' && b.scope !== 'ADMIN') {
+        return res.status(400).json({ error: 'Super Admin role scope cannot be changed from ADMIN.' });
+      }
+      role.scope = b.scope;
+    }
+    if (b.description !== undefined) {
+      role.description = b.description;
+    }
+    if (b.authorities) {
+      const unknownAuths = b.authorities.filter((a) => !VALID_AUTHORITY_CODES.has(a));
+      if (unknownAuths.length > 0) {
+        return res.status(400).json({ error: `Unknown authority code(s): ${unknownAuths.join(', ')}` });
+      }
+      const cleanAuths = Array.from(new Set(b.authorities));
+      if (role.id === 'role-admin' && !cleanAuths.includes('ALL_AUTHORITIES')) {
+        return res.status(400).json({ error: 'Super Admin must retain ALL_AUTHORITIES to prevent platform lockout.' });
+      }
+      if (role.scope !== 'ADMIN' && cleanAuths.includes('ALL_AUTHORITIES')) {
+        return res.status(400).json({ error: 'ALL_AUTHORITIES can only be granted to ADMIN scope roles.' });
+      }
+      role.authorities = cleanAuths;
+      // Immediately synchronize live authorities on every user currently assigned to this role!
+      for (const u of state.users) {
+        if (u.roleId === role.id) {
+          u.authorities = [...cleanAuths];
+        }
+      }
+    }
+    flushStateSave(state);
+    const liveRole = enrichRolesWithLiveUsers([role], state.users)[0];
+    res.json({ role: liveRole, syncedUsers: liveRole.userCount });
+  });
+
+  router.delete('/roles/:id', requireAuth, requireAuthority('ALL_AUTHORITIES'), (req, res) => {
+    const role = state.roles.find((r) => r.id === req.params.id);
+    if (!role) return res.status(404).json({ error: 'Role not found.' });
+    if (role.isSystem || SYSTEM_ROLE_IDS.has(role.id)) {
+      return res.status(409).json({ error: `System role "${role.name}" cannot be deleted.` });
+    }
+    const assignedCount = state.users.filter((u) => u.roleId === role.id).length;
+    if (assignedCount > 0) {
+      return res.status(409).json({
+        error: `Cannot delete "${role.name}" while ${assignedCount} user(s) are assigned. Reassign them first.`,
+      });
+    }
+    state.roles = state.roles.filter((r) => r.id !== role.id);
+    flushStateSave(state);
+    res.json({ ok: true });
+  });
+
+  router.get('/users', requireAuth, (req, res) => {
+    const allowed = getAccessibleTenantIds(req.auth, state.tenants);
+    const list = state.users.filter((u) => allowed.has(u.tenantId)).map(getSafeUser);
+    res.json({ users: list });
+  });
+
+  router.patch('/users/:id/role', requireAuth, requireAuthority('ALL_AUTHORITIES'), (req, res) => {
+    const user = state.users.find((u) => u.id === req.params.id);
+    if (!user) return res.status(404).json({ error: 'User account not found.' });
+    const parsed = AssignUserRoleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid role assignment.' });
+    }
+    const targetRole = state.roles.find((r) => r.id === parsed.data.roleId);
+    if (!targetRole) return res.status(404).json({ error: 'Target role not found.' });
+
+    const isCurrentlySuperAdmin = user.roleId === 'role-admin' || user.authorities.includes('ALL_AUTHORITIES');
+    const willBeSuperAdmin = targetRole.id === 'role-admin' || targetRole.authorities.includes('ALL_AUTHORITIES');
+    if (isCurrentlySuperAdmin && !willBeSuperAdmin) {
+      const otherAdmins = state.users.filter(
+        (u) => u.id !== user.id && (u.roleId === 'role-admin' || u.authorities.includes('ALL_AUTHORITIES'))
+      );
+      if (otherAdmins.length === 0) {
+        return res.status(409).json({ error: 'Cannot demote the last remaining Super Admin account.' });
+      }
+    }
+
+    user.roleId = targetRole.id;
+    user.authorities = [...targetRole.authorities];
+    flushStateSave(state);
+    res.json({
+      user: getSafeUser(user),
+      roles: enrichRolesWithLiveUsers(state.roles, state.users),
+    });
   });
 
   router.post('/enquiries', requireAuth, (req, res) => {
@@ -2634,7 +3809,7 @@ export function createApiRouter(io: SocketServer) {
       tenantId: req.auth!.tenantId || 't-root',
       leadName: b.leadName,
       company: b.company || '',
-      phone: b.phone,
+      phone: normalizeIndianPhone(b.phone) || b.phone,
       city: b.city || '',
       vehicleCount: b.vehicleCount,
       stage: 'NEW' as const,
@@ -2642,7 +3817,7 @@ export function createApiRouter(io: SocketServer) {
       notes: b.notes || '',
     };
     state.enquiries.unshift(enq);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.status(201).json(enq);
   });
 
@@ -2658,7 +3833,7 @@ export function createApiRouter(io: SocketServer) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid enquiry update.' });
     }
     Object.assign(enq, parsed.data);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json(enq);
   });
 
@@ -2670,7 +3845,7 @@ export function createApiRouter(io: SocketServer) {
       return res.status(403).json({ error: 'Access denied for this enquiry.' });
     }
     state.enquiries = state.enquiries.filter((e) => e.id !== req.params.id);
-    scheduleSaveState(state);
+    flushStateSave(state);
     res.json({ ok: true });
   });
 
@@ -2772,7 +3947,7 @@ export function createApiRouter(io: SocketServer) {
     if (config.traccarEnabled) {
       void syncDeviceToTraccar(newVehicle);
     }
-    scheduleSaveState(state);
+    flushStateSave(state);
     emitToTenant(io, newVehicle.tenantId, 'vehicle:created', newVehicle);
     res.status(201).json(newVehicle);
   });

@@ -97,8 +97,9 @@ export function startLiveSimulator(io: SocketServer) {
       }
 
       const speedDelta = (Math.random() - 0.48) * 4;
-      const baseSpeed = v.category === 'EV' ? 56 : v.category === 'CAR' ? 42 : v.category === 'TEMP_VAN' ? 78 : 64;
-      const nextSpeed = Math.round(Math.max(26, Math.min(92, (v.telemetry.speedKmph || baseSpeed) + speedDelta)));
+      const baseSpeed = v.category === 'EV' ? 56 : v.category === 'CAR' ? 42 : v.category === 'TEMP_VAN' ? 72 : 64;
+      const maxDemoSpeed = v.routeKey === 'jaipurDelhi' ? 78 : 88;
+      const nextSpeed = Math.round(Math.max(26, Math.min(maxDemoSpeed, (v.telemetry.speedKmph || baseSpeed) + speedDelta)));
 
       // Advance by exact distance in meters along the real road polyline (ping-pong at endpoints — zero teleporting!)
       const deltaM = ((nextSpeed * 1000) / 3600) * (TICK_MS / 1000) * DEMO_PACE_MULTIPLIER;

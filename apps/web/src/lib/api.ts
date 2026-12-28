@@ -24,22 +24,55 @@ function isNativeApp(): boolean {
   );
 }
 
+function isLocalDevHost(hostname: string): boolean {
+  return !hostname || hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+}
+
+function isConfiguredRemoteUrl(url: string | undefined): url is string {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return !isLocalDevHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function getApiUrl(): string {
+  const envApiUrl = process.env.NEXT_PUBLIC_API_URL;
   if (typeof window !== 'undefined') {
     const saved = window.localStorage.getItem(STORAGE_KEY)?.trim();
     if (saved) return saved.replace(/\/+$/, '');
     if (isNativeApp()) {
-      return (process.env.NEXT_PUBLIC_API_URL || DEFAULT_LAN_API_URL).replace(/\/+$/, '');
+      return (envApiUrl || DEFAULT_LAN_API_URL).replace(/\/+$/, '');
     }
-    if (
-      window.location.hostname &&
-      window.location.hostname !== 'localhost' &&
-      window.location.hostname !== '127.0.0.1'
-    ) {
+    // Production reverse-proxy mode (e.g. https://app.vandetrack.com -> https://api.vandetrack.com)
+    if (isConfiguredRemoteUrl(envApiUrl)) {
+      return envApiUrl.trim().replace(/\/+$/, '');
+    }
+    if (!isLocalDevHost(window.location.hostname)) {
+      if (window.location.protocol === 'https:') {
+        // Avoid broken https://app.<domain>:4000 mixed/closed-port guess behind Caddy
+        return `${window.location.protocol}//${window.location.hostname}`.replace(/\/+$/, '');
+      }
       return `${window.location.protocol}//${window.location.hostname}:4000`;
     }
   }
-  return (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000').replace(/\/+$/, '');
+  return (envApiUrl || 'http://localhost:4000').replace(/\/+$/, '');
+}
+
+export function getWsUrl(): string {
+  if (typeof window !== 'undefined') {
+    const saved = window.localStorage.getItem(STORAGE_KEY)?.trim();
+    if (saved) return saved.replace(/\/+$/, '');
+    const envWsUrl = process.env.NEXT_PUBLIC_WS_URL;
+    if (isConfiguredRemoteUrl(envWsUrl)) {
+      return envWsUrl.trim().replace(/\/+$/, '');
+    }
+  }
+  return getApiUrl();
 }
 
 export function setApiUrl(url: string) {
@@ -122,7 +155,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit, timeoutMs = 
 }
 
 export function connectSocket(): Socket {
-  return io(getApiUrl(), {
+  return io(getWsUrl(), {
     auth: (cb) => {
       const token = getAuthToken();
       cb(token ? { token } : {});

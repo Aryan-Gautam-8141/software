@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   CalendarClock,
   ChevronDown,
@@ -19,11 +19,64 @@ import {
   Waypoints,
   Wrench,
 } from 'lucide-react';
-import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { ReportCatalogGroup, ScheduledReport, TollRecord, Vehicle, VehicleExpense } from '@/lib/types';
 import { apiFetch, getApiUrl, getAuthToken } from '@/lib/api';
 import { exportTextFile } from '@/lib/nativeBridge';
 import { isValidEmail, isValidIndianPhone } from '@/lib/validation';
+
+interface ChartTooltipProps {
+  active?: boolean;
+  payload?: { name?: string; value?: number | string; color?: string; dataKey?: string }[];
+  label?: string;
+  colorMap?: Record<string, string>;
+}
+
+function formatChartNum(val: number): string {
+  if (!Number.isFinite(val)) return '0';
+  if (Math.abs(val) >= 1000) return val.toLocaleString('en-IN', { maximumFractionDigits: 1 });
+  return Number.isInteger(val) ? String(val) : val.toFixed(1);
+}
+
+function ReportsChartTooltip({ active, payload, label, colorMap }: ChartTooltipProps) {
+  if (!active || !payload || payload.length === 0) return null;
+  const allZero = payload.every((entry) => Number(entry.value ?? 0) === 0);
+  return (
+    <div className="min-w-[172px] rounded-xl border border-vt-line bg-vt-card px-3 py-2.5 shadow-[0_12px_30px_rgba(16,32,26,0.16)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.5)]">
+      <div className="mb-1.5 flex items-center justify-between gap-3 border-b border-vt-line pb-1.5">
+        <span className="font-display text-xs font-extrabold tracking-wide text-vt-ink">{label}</span>
+        {allZero && (
+          <span className="rounded-full bg-vt-surface2 px-1.5 py-0.5 text-[9px] font-bold text-vt-muted">
+            Idle / 0
+          </span>
+        )}
+      </div>
+      <div className="space-y-1">
+        {payload.map((entry, idx) => {
+          const num = Number(entry.value ?? 0);
+          const key = String(entry.dataKey ?? '');
+          const rawColor = entry.color || '';
+          const dotColor =
+            colorMap?.[key] || (!rawColor.startsWith('url(') && rawColor ? rawColor : '#0e7a3d');
+          return (
+            <div key={`${key || idx}`} className="flex items-center justify-between gap-4 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-vt-muted">
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: dotColor }}
+                />
+                <span>{entry.name}</span>
+              </span>
+              <span className="font-display font-extrabold tabular-nums text-vt-ink">
+                {formatChartNum(num)}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 interface ReportsViewProps {
   reportCatalog: ReportCatalogGroup[];
@@ -32,6 +85,7 @@ interface ReportsViewProps {
   tolls?: TollRecord[];
   scheduledReports: ScheduledReport[];
   initialReportKey?: string | null;
+  initialVehicleId?: string | null;
   onConsumeInitialReport?: () => void;
   onCreateSchedule: (payload: Record<string, unknown>) => Promise<void>;
   onToggleSchedule?: (id: string, enabled: boolean) => Promise<void>;
@@ -67,12 +121,15 @@ export default function ReportsView({
   tolls = [],
   scheduledReports,
   initialReportKey,
+  initialVehicleId,
   onConsumeInitialReport,
   onCreateSchedule,
   onToggleSchedule,
   onDeleteSchedule,
 }: ReportsViewProps) {
   const [selectedKey, setSelectedKey] = useState('daywise_distance');
+  const [hiddenSeries, setHiddenSeries] = useState<string[]>([]);
+  const chartGradPrefix = useId().replace(/:/g, '');
   const [catQuery, setCatQuery] = useState('');
   const [phaseFilter, setPhaseFilter] = useState<'ALL' | 'P1' | 'P2' | 'P3'>('ALL');
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
@@ -108,6 +165,9 @@ export default function ReportsView({
   useEffect(() => {
     if (!initialReportKey) return;
     setSelectedKey(initialReportKey);
+    if (initialVehicleId) {
+      setSelectedVehicle(initialVehicleId);
+    }
     setViewMode('OVERVIEW');
     setTableQuery('');
     const parentGrp = reportCatalog.find((g) => g.items.some((i) => i.key === initialReportKey));
@@ -115,7 +175,7 @@ export default function ReportsView({
       setOpenGroups((prev) => ({ ...prev, [parentGrp.group]: true }));
     }
     onConsumeInitialReport?.();
-  }, [initialReportKey, reportCatalog, onConsumeInitialReport]);
+  }, [initialReportKey, initialVehicleId, reportCatalog, onConsumeInitialReport]);
 
   const filteredCatalog = useMemo(() => {
     const q = catQuery.trim().toLowerCase();
@@ -742,6 +802,56 @@ export default function ReportsView({
     }
   }, [selectedKey, selectedMeta?.label, reportData.columns, filteredRows, scopedVehicles, selectedVehicle, chartData]);
 
+  useEffect(() => {
+    setHiddenSeries([]);
+  }, [selectedKey]);
+
+  const toggleSeries = (key: string) => {
+    setHiddenSeries((prev) => {
+      if (prev.includes(key)) return prev.filter((k) => k !== key);
+      if (activeChart.series.length - prev.length <= 1) return prev;
+      return [...prev, key];
+    });
+  };
+
+  const chartStats = useMemo(() => {
+    if (activeChart.data.length === 0 || activeChart.series.length === 0) return null;
+    const primary = activeChart.series[0];
+    let peakVal = -Infinity;
+    let peakLabel = '';
+    let sum = 0;
+    let nonZeroCount = 0;
+    for (const row of activeChart.data) {
+      const v = Number(row[primary.key] ?? 0);
+      if (!Number.isFinite(v)) continue;
+      sum += v;
+      if (v > 0) nonZeroCount += 1;
+      if (v > peakVal) {
+        peakVal = v;
+        peakLabel = String(row.name ?? '');
+      }
+    }
+    const unitMatch = primary.name.match(/\(([^)]+)\)/);
+    return {
+      peakLabel: peakVal > 0 ? peakLabel : '',
+      peakVal: peakVal > 0 ? peakVal : 0,
+      avgVal: nonZeroCount > 0 ? sum / nonZeroCount : 0,
+      unit: unitMatch ? unitMatch[1] : '',
+    };
+  }, [activeChart]);
+
+  const seriesColorMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const s of activeChart.series) map[s.key] = s.color;
+    return map;
+  }, [activeChart.series]);
+
+  const themeTickColor = (hex?: string) => {
+    if (hex === '#0e7a3d') return 'var(--vt-chart-green)';
+    if (hex === '#f2790d') return 'var(--vt-chart-orange)';
+    return hex || 'var(--vt-muted)';
+  };
+
   const applyDatePreset = (preset: 'TODAY' | 'YESTERDAY' | 'LAST7' | 'CLEAR') => {
     if (preset === 'TODAY') {
       const t = localIstDateStr(0);
@@ -1072,43 +1182,154 @@ export default function ReportsView({
             )}
 
             {/* Dynamic Recharts Graph — reflects the currently selected Report Category! */}
-            <div className="vt-card p-4">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-bold text-vt-ink">{activeChart.title}</div>
-                <span className="text-[10px] font-semibold text-vt-muted">{activeChart.subtitle}</span>
+            <div className="vt-card relative overflow-hidden p-4 sm:p-5">
+              <div className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-vt-green via-emerald-400/60 to-vt-orange" />
+
+              <div className="mb-3 flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
+                <div>
+                  <div className="font-display text-sm font-bold text-vt-ink">{activeChart.title}</div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10.5px] font-semibold text-vt-muted">
+                    <span>{activeChart.subtitle}</span>
+                    {chartStats && chartStats.peakVal > 0 && (
+                      <>
+                        <span className="text-vt-line">•</span>
+                        <span>
+                          Peak:{' '}
+                          <span className="font-bold text-vt-ink">
+                            {chartStats.peakLabel} ({formatChartNum(chartStats.peakVal)}{chartStats.unit ? ` ${chartStats.unit}` : ''})
+                          </span>
+                        </span>
+                        <span className="text-vt-line">•</span>
+                        <span>
+                          Active Avg:{' '}
+                          <span className="font-bold text-vt-ink">
+                            {formatChartNum(chartStats.avgVal)}{chartStats.unit ? ` ${chartStats.unit}` : ''}
+                          </span>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Interactive Series Pill Legend */}
+                {activeChart.series.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeChart.series.map((s) => {
+                      const hidden = hiddenSeries.includes(s.key);
+                      return (
+                        <button
+                          key={s.key}
+                          type="button"
+                          onClick={() => toggleSeries(s.key)}
+                          aria-pressed={!hidden}
+                          title={hidden ? `Show ${s.name}` : `Hide ${s.name}`}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                            hidden
+                              ? 'border-vt-line bg-vt-surface2 text-vt-muted opacity-55 hover:opacity-100'
+                              : 'border-vt-line bg-vt-card text-vt-ink shadow-sm hover:border-slate-300 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <span
+                            className="h-2.5 w-2.5 rounded-full"
+                            style={{ backgroundColor: hidden ? '#94a3b8' : s.color }}
+                          />
+                          <span>{s.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
+
               {activeChart.data.length === 0 ? (
-                <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-vt-line bg-vt-surface2/50 text-xs text-vt-muted">
+                <div className="flex h-48 items-center justify-center rounded-xl border border-dashed border-vt-line bg-vt-surface2/50 text-xs font-medium text-vt-muted">
                   No data available to chart for the current filters.
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <div className="h-56" style={{ minWidth: activeChart.data.length > 14 ? `${activeChart.data.length * 52}px` : '100%' }}>
+                <div className="overflow-x-auto pb-1">
+                  <div
+                    className="h-60"
+                    style={{
+                      minWidth: activeChart.data.length > 14 ? `${activeChart.data.length * 56}px` : '100%',
+                    }}
+                  >
                     <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={activeChart.data}>
-                        <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
+                      <BarChart
+                        data={activeChart.data}
+                        barGap={4}
+                        barCategoryGap="24%"
+                        margin={{ top: 10, right: activeChart.dualAxis ? 8 : 12, left: 0, bottom: activeChart.data.length > 10 ? 12 : 4 }}
+                      >
+                        <defs>
+                          {activeChart.series.map((s) => (
+                            <linearGradient
+                              key={s.key}
+                              id={`${chartGradPrefix}-${s.key}`}
+                              x1="0"
+                              y1="0"
+                              x2="0"
+                              y2="1"
+                            >
+                              <stop offset="0%" stopColor={s.color} stopOpacity={0.95} />
+                              <stop offset="100%" stopColor={s.color} stopOpacity={0.7} />
+                            </linearGradient>
+                          ))}
+                        </defs>
+                        <CartesianGrid vertical={false} strokeDasharray="4 4" stroke="var(--vt-line)" />
                         <XAxis
                           dataKey="name"
-                          tick={{ fontSize: 10 }}
+                          axisLine={{ stroke: 'var(--vt-line)' }}
+                          tickLine={false}
+                          tick={{ fontSize: 10.5, fontWeight: 600, fill: 'var(--vt-muted)' }}
                           interval={0}
-                          angle={activeChart.data.length > 10 ? -20 : 0}
+                          angle={activeChart.data.length > 10 ? -24 : 0}
                           textAnchor={activeChart.data.length > 10 ? 'end' : 'middle'}
-                          height={activeChart.data.length > 10 ? 44 : 28}
+                          height={activeChart.data.length > 10 ? 48 : 30}
+                          dy={4}
                         />
-                        <YAxis yAxisId="left" tick={{ fontSize: 10 }} />
-                        {activeChart.dualAxis && <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 10 }} />}
-                        <Tooltip />
-                        <Legend wrapperStyle={{ fontSize: 11 }} />
-                        {activeChart.series.map((s) => (
-                          <Bar
-                            key={s.key}
-                            yAxisId={activeChart.dualAxis ? s.yAxis || 'left' : 'left'}
-                            dataKey={s.key}
-                            name={s.name}
-                            fill={s.color}
-                            radius={[6, 6, 0, 0]}
+                        <YAxis
+                          yAxisId="left"
+                          axisLine={false}
+                          tickLine={false}
+                          width={42}
+                          tick={{
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            fill: activeChart.dualAxis ? themeTickColor(activeChart.series[0]?.color) : 'var(--vt-muted)',
+                          }}
+                        />
+                        {activeChart.dualAxis && (
+                          <YAxis
+                            yAxisId="right"
+                            orientation="right"
+                            axisLine={false}
+                            tickLine={false}
+                            width={38}
+                            tick={{
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              fill: themeTickColor(activeChart.series[1]?.color),
+                            }}
                           />
-                        ))}
+                        )}
+                        <Tooltip
+                          cursor={{ fill: 'rgb(var(--vt-green-rgb) / 0.06)', radius: 8 }}
+                          content={<ReportsChartTooltip colorMap={seriesColorMap} />}
+                        />
+                        {activeChart.series
+                          .filter((s) => !hiddenSeries.includes(s.key))
+                          .map((s) => (
+                            <Bar
+                              key={s.key}
+                              yAxisId={activeChart.dualAxis ? s.yAxis || 'left' : 'left'}
+                              dataKey={s.key}
+                              name={s.name}
+                              fill={`url(#${chartGradPrefix}-${s.key})`}
+                              radius={[7, 7, 2, 2]}
+                              maxBarSize={26}
+                              animationDuration={450}
+                            />
+                          ))}
                       </BarChart>
                     </ResponsiveContainer>
                   </div>

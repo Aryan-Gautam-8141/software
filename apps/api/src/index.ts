@@ -87,7 +87,11 @@ app.get('/', (req, res) => {
   const accept = req.header('Accept') || '';
   if (accept.includes('text/html') && req.query.format !== 'json') {
     const host = (req.hostname || 'localhost').replace(/[^a-zA-Z0-9.:-]/g, '');
-    const webUrl = config.isProd ? `https://${host}` : `http://${host}:3005`;
+    const primaryCorsOrigin = config.corsOrigin.split(',').map((s) => s.trim()).find((s) => /^https?:\/\//i.test(s));
+    const webUrl = config.isProd
+      ? (primaryCorsOrigin || `https://${host.replace(/^api\./i, 'app.')}`)
+      : `http://${host}:3005`;
+    const webLabel = config.isProd ? webUrl : `${host}:3005`;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.send(`<!doctype html>
 <html lang="en">
@@ -110,7 +114,7 @@ app.get('/', (req, res) => {
   <div class="card">
     <div class="badge">API Running · Port ${config.port}</div>
     <h1>VandeTrack Backend API</h1>
-    <p>You opened the JSON API port (<code>:${config.port}</code>).<br/>Tap below to open the VandeTrack Web App UI (<code>:3005</code>):</p>
+    <p>You opened the backend API endpoint.<br/>Tap below to open the VandeTrack Web App (<code>${webLabel}</code>):</p>
     <a class="btn" href="${webUrl}">Open VandeTrack Web App</a>
     <a class="sub" href="/api/health">View /api/health status</a>
   </div>

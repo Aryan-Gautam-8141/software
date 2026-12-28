@@ -116,13 +116,24 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+let liveAuthorityResolver: ((userId: string) => string[] | null) | null = null;
+
+/**
+ * Registers a live store lookup so `requireAuthority()` immediately reflects
+ * RBAC role edits or role reassignments without waiting for existing JWTs to expire.
+ */
+export function setLiveAuthorityResolver(resolver: ((userId: string) => string[] | null) | null) {
+  liveAuthorityResolver = resolver;
+}
+
 /** Express middleware requiring a specific authority code (or ALL_AUTHORITIES) */
 export function requireAuthority(authority: string) {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!req.auth) {
       return res.status(401).json({ error: 'Authentication required.' });
     }
-    const auths = req.auth.authorities || [];
+    const liveAuths = liveAuthorityResolver ? liveAuthorityResolver(req.auth.sub) : null;
+    const auths = liveAuths ?? req.auth.authorities ?? [];
     if (auths.includes('ALL_AUTHORITIES') || auths.includes(authority)) {
       return next();
     }

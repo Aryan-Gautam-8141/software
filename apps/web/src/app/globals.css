@@ -22,12 +22,28 @@
   --vt-surface-2: #fbfdfc;
   --vt-line: #e2ece5;
   --vt-dark: #0b1f14;
+  --vt-green-rgb: 14 122 61;
+  --vt-green-2-rgb: 10 92 46;
+  --vt-green-soft-rgb: 232 245 238;
+  --vt-orange-rgb: 242 121 13;
+  --vt-orange-2-rgb: 217 102 10;
+  --vt-orange-soft-rgb: 255 241 227;
+  --vt-ink-rgb: 16 32 26;
+  --vt-muted-rgb: 92 111 100;
+  --vt-bg-rgb: 246 250 247;
+  --vt-card-rgb: 255 255 255;
+  --vt-surface-2-rgb: 251 253 252;
+  --vt-line-rgb: 226 236 229;
+  --vt-dark-rgb: 11 31 20;
   --vt-kpi-blue: #1976d2;
+  --vt-chart-green: #0e7a3d;
+  --vt-chart-orange: #d9660a;
   --vt-shadow: 0 8px 24px rgba(16, 32, 26, 0.07);
   --vt-shadow-lg: 0 20px 50px rgba(16, 32, 26, 0.14);
 }
 
 html.dark {
+  color-scheme: dark;
   --vt-green: #1ea85a;
   --vt-green-2: #158647;
   --vt-green-soft: #123324;
@@ -41,7 +57,22 @@ html.dark {
   --vt-surface-2: #1b2822;
   --vt-line: #26362e;
   --vt-dark: #070d0a;
+  --vt-green-rgb: 30 168 90;
+  --vt-green-2-rgb: 21 134 71;
+  --vt-green-soft-rgb: 18 51 36;
+  --vt-orange-rgb: 245 145 50;
+  --vt-orange-2-rgb: 217 102 10;
+  --vt-orange-soft-rgb: 51 32 13;
+  --vt-ink-rgb: 233 242 236;
+  --vt-muted-rgb: 163 184 171;
+  --vt-bg-rgb: 12 19 16;
+  --vt-card-rgb: 21 31 26;
+  --vt-surface-2-rgb: 27 40 34;
+  --vt-line-rgb: 38 54 46;
+  --vt-dark-rgb: 7 13 10;
   --vt-kpi-blue: #60a5fa;
+  --vt-chart-green: #34d399;
+  --vt-chart-orange: #fb923c;
   --vt-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
   --vt-shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55);
 }
@@ -118,6 +149,23 @@ html.dark .leaflet-control-attribution a {
 }
 html.dark .leaflet-container {
   background: #101b16;
+}
+/* Eliminate 1px white tile seam lines on Windows fractional DPI scaling (125%/150%) & Tailwind Preflight */
+.leaflet-tile-container img.leaflet-tile {
+  max-width: none !important;
+  max-height: none !important;
+  width: 256.5px !important;
+  height: 256.5px !important;
+}
+.leaflet-tooltip {
+  background: var(--vt-card);
+  color: var(--vt-ink);
+  border: 1px solid var(--vt-line);
+  border-radius: 10px;
+  box-shadow: var(--vt-shadow);
+  font-family: var(--font-manrope), sans-serif;
+  font-size: 11px;
+  padding: 5px 8px;
 }
 .leaflet-popup-content-wrapper {
   background: var(--vt-card);
