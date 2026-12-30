@@ -8,7 +8,13 @@ export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
 echo "1/4 Building static Next.js bundle for APK..."
 cd "$REPO_ROOT/apps/web"
-NEXT_EXPORT=true NEXT_PUBLIC_API_URL="${NEXT_PUBLIC_API_URL:-http://192.168.1.3:4000}" npm run build
+# No personal LAN IP is hardcoded: set NEXT_PUBLIC_API_URL to a URL reachable from
+# the phone (your PC's LAN IP for same-WiFi dev, or https://api.<domain> for release).
+if [ -z "${NEXT_PUBLIC_API_URL:-}" ]; then
+  echo "WARNING: NEXT_PUBLIC_API_URL not set — defaulting to http://localhost:4000 (reachable only from an emulator on this PC)."
+  echo "         For a physical phone on the same Wi-Fi, run e.g.: NEXT_PUBLIC_API_URL=http://<this-pc-lan-ip>:4000 bash scripts/build-apk.sh"
+fi
+NEXT_EXPORT=true NEXT_PUBLIC_API_URL="${NEXT_PUBLIC_API_URL:-http://localhost:4000}" npm run build
 
 echo "2/4 Syncing Capacitor Android project..."
 npx cap sync android

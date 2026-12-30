@@ -35,7 +35,8 @@ import { buildInsertPositionSql } from '../store/pgRepository.js';
 import { buildRoadPolyline, findNearestDistanceOnRoute, samplePointAtDistance } from '../services/roadRouting.js';
 import { checkTraccarHealth } from '../services/traccar.js';
 import { createApiRouter } from '../routes/api.js';
-import { config } from '../config.js';
+import { assertProductionConfig, config } from '../config.js';
+import { createSeedState, toProductionCleanState } from '../store/seed.js';
 import { state } from '../store/db.js';
 import { loadStateFromDisk, saveStateToDiskSync, setStoreFilePath } from '../store/repository.js';
 
@@ -2576,5 +2577,106 @@ test('Add Vehicle guards: zero IMEI, partial/Null-Island coords, attributes vali
     state.tenants = state.tenants.filter((t) => !createdTenantIds.includes(t.id));
     state.users = state.users.filter((u) => !createdUserIds.includes(u.id));
     server.close();
+  }
+});
+
+test('Production clean boot: only root HQ tenant + configured Super Admin + 6 system roles, zero demo data, demo state untouched', () => {
+  const demo = createSeedState();
+  assert.ok(demo.vehicles.length > 0, 'Demo seed must contain demo vehicles by default');
+  const demoRootCoins = demo.tenants.find((t) => t.id === 't-root')?.coinBalance ?? 0;
+  assert.ok(demoRootCoins > 0, 'Demo root tenant carries demo coins');
+
+  const clean = toProductionCleanState(demo);
+
+  assert.equal(clean.tenants.length, 1);
+  assert.equal(clean.tenants[0].id, 't-root');
+  assert.equal(clean.tenants[0].type, 'SUPER_ADMIN');
+  assert.equal(clean.tenants[0].coinBalance, 0);
+  assert.equal(clean.tenants[0].alertWalletInr, 0);
+  assert.equal(clean.tenants[0].vehicleCount, 0);
+
+  assert.equal(clean.users.length, 1);
+  assert.equal(clean.users[0].id, 'usr-admin');
+  assert.equal(clean.users[0].email, config.adminEmail);
+  assert.equal(clean.users[0].roleId, 'role-admin');
+
+  assert.equal(clean.roles.length, 6);
+  assert.ok(clean.roles.every((r) => r.isSystem));
+  assert.equal(clean.roles.find((r) => r.id === 'role-admin')?.userCount, 1);
+  assert.ok(clean.roles.filter((r) => r.id !== 'role-admin').every((r) => r.userCount === 0));
+
+  const emptyCollections: [string, unknown[]][] = [
+    ['drivers', clean.drivers],
+    ['geofences', clean.geofences],
+    ['pois', clean.pois],
+    ['vehicles', clean.vehicles],
+    ['devices', clean.devices],
+    ['alerts', clean.alerts],
+    ['alertRules', clean.alertRules],
+    ['unregisteredDevices', clean.unregisteredDevices],
+    ['expenses', clean.expenses],
+    ['outboundWebhooks', clean.outboundWebhooks],
+    ['coinTransactions', clean.coinTransactions],
+    ['invoices', clean.invoices],
+    ['jobSheets', clean.jobSheets],
+    ['fitmentCertificates', clean.fitmentCertificates],
+    ['documents', clean.documents],
+    ['tickets', clean.tickets],
+    ['enquiries', clean.enquiries],
+    ['callLogs', clean.callLogs],
+    ['announcements', clean.announcements],
+    ['tolls', clean.tolls],
+    ['scheduledReports', clean.scheduledReports],
+    ['shareLinks', clean.shareLinks],
+    ['commandLogs', clean.commandLogs],
+  ];
+  for (const [name, rows] of emptyCollections) {
+    assert.equal(rows.length, 0, `clean boot must empty ${name}`);
+  }
+
+  // Source demo state must not be mutated by the derivation
+  assert.equal(demo.tenants.find((t) => t.id === 't-root')?.coinBalance, demoRootCoins);
+  assert.ok(demo.vehicles.length > 0);
+});
+
+test('Production config fail-fast: dev-default safety PIN and copied .env.example placeholders are rejected', () => {
+  const saved = {
+    isProd: config.isProd,
+    jwtSecret: config.jwtSecret,
+    adminPassword: config.adminPassword,
+    corsOrigin: config.corsOrigin,
+    traccarWebhookSecret: config.traccarWebhookSecret,
+    defaultSafetyPin: config.defaultSafetyPin,
+    envJwtSecret: process.env.JWT_SECRET,
+  };
+  try {
+    // assertProductionConfig also verifies JWT_SECRET env presence/length directly
+    process.env.JWT_SECRET = 'x'.repeat(40);
+    config.isProd = true;
+    config.jwtSecret = 'x'.repeat(40);
+    config.adminPassword = 'StrongProdPass123!';
+    config.corsOrigin = 'https://app.example.com';
+    config.traccarWebhookSecret = 'strong-webhook-secret-1234567890';
+    config.defaultSafetyPin = '1234';
+    assert.throws(() => assertProductionConfig(), /DEFAULT_SAFETY_PIN/);
+
+    config.defaultSafetyPin = '987654';
+    assert.doesNotThrow(() => assertProductionConfig());
+
+    config.jwtSecret = 'change-this-to-a-64-char-random-secret-in-production';
+    assert.throws(() => assertProductionConfig(), /JWT_SECRET/);
+
+    config.jwtSecret = 'x'.repeat(40);
+    config.adminPassword = 'change-this-admin-password';
+    assert.throws(() => assertProductionConfig(), /ADMIN_PASSWORD/);
+  } finally {
+    config.isProd = saved.isProd;
+    config.jwtSecret = saved.jwtSecret;
+    config.adminPassword = saved.adminPassword;
+    config.corsOrigin = saved.corsOrigin;
+    config.traccarWebhookSecret = saved.traccarWebhookSecret;
+    config.defaultSafetyPin = saved.defaultSafetyPin;
+    if (saved.envJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = saved.envJwtSecret;
   }
 });

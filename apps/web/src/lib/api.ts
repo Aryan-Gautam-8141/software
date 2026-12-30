@@ -1,6 +1,19 @@
 import { io, type Socket } from 'socket.io-client';
 
-export const DEFAULT_LAN_API_URL = 'http://192.168.1.3:4000';
+// No personal LAN IP is shipped in the app: the LAN fallback is derived from the
+// current host at runtime (see getDefaultLanApiUrl). The constant below is kept
+// for existing imports (diagnostics screen) and resolves to localhost by default.
+export const DEFAULT_LAN_API_URL = 'http://localhost:4000';
+
+/** Best-effort LAN/dev API URL for the diagnostics screen, derived from the current host (never a hardcoded personal IP) */
+export function getDefaultLanApiUrl(): string {
+  if (typeof window === 'undefined') return DEFAULT_LAN_API_URL;
+  const { protocol, hostname } = window.location;
+  if (!hostname || hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') {
+    return DEFAULT_LAN_API_URL;
+  }
+  return `${protocol}//${hostname}:4000`;
+}
 const STORAGE_KEY = 'vt_api_url';
 const TOKEN_KEY = 'vt_auth_token';
 const USER_KEY = 'vt_auth_user';

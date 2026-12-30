@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "fix/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install (locked)
+        run: npm ci
+
+      - name: Build API (tsc)
+        run: npm run build --workspace=@vandetrack/api
+
+      - name: API regression tests (22)
+        run: node --test apps/api/dist/__tests__/regression.test.js
+
+      - name: Web typecheck
+        working-directory: apps/web
+        run: npx tsc --noEmit
+
+      - name: Build Web (next build)
+        run: npm run build --workspace=@vandetrack/web

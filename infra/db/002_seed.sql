@@ -13,8 +13,9 @@ VALUES (
   'en'
 ) ON CONFLICT (id) DO NOTHING;
 
+-- Clean production reference seed: zero balances (never demo coins on a fresh VPS)
 INSERT INTO coin_wallets (tenant_id, coin_balance, alert_wallet_inr)
-VALUES ('00000000-0000-0000-0000-000000000001', 12500, 15000.00)
+VALUES ('00000000-0000-0000-0000-000000000001', 0, 0.00)
 ON CONFLICT (tenant_id) DO NOTHING;
 
 INSERT INTO roles (id, tenant_id, name, scope, is_system) VALUES

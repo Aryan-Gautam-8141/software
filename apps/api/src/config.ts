@@ -24,6 +24,11 @@ export const config = {
   adminPassword: process.env.ADMIN_PASSWORD || 'admin123',
   defaultSafetyPin: process.env.DEFAULT_SAFETY_PIN || '1234',
 
+  // Clean production boot: when true, a fresh store contains only the root
+  // VandeTrack HQ tenant, the configured Super Admin user, and the 6 system
+  // RBAC roles — zero demo vehicles/alerts/invoices/coins (default false for dev)
+  productionCleanBoot: process.env.PRODUCTION_CLEAN_BOOT === 'true',
+
   // Simulator: OFF by default so only real GPS devices move unless explicitly enabled
   simulatorEnabled: process.env.ENABLE_SIMULATOR === 'true',
 
@@ -67,18 +72,29 @@ export const config = {
   geoUserAgent: process.env.GEO_USER_AGENT || 'VandeTrack-GPS/2.1 (ops@vandetrack.com)',
 };
 
+/** Placeholder values shipped in .env.example — copying one verbatim into production must still fail fast */
+const KNOWN_PLACEHOLDER_SECRETS = new Set([
+  'change-this-to-a-64-char-random-secret-in-production',
+  'change-this-admin-password',
+  'replace-with-strong-webhook-secret',
+  'vt-local-webhook-secret-change-me',
+]);
+
 /** Fail-fast check invoked in production startup so default secrets can never go live */
 export function assertProductionConfig(): void {
   if (!config.isProd) return;
   const issues: string[] = [];
-  if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
-    issues.push('JWT_SECRET must be set to at least 32 characters in production.');
+  if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32 || KNOWN_PLACEHOLDER_SECRETS.has(config.jwtSecret)) {
+    issues.push('JWT_SECRET must be set to a private random value of at least 32 characters in production.');
   }
-  if (config.traccarWebhookSecret === 'vt-local-webhook-secret-change-me') {
+  if (config.traccarWebhookSecret === 'vt-local-webhook-secret-change-me' || KNOWN_PLACEHOLDER_SECRETS.has(config.traccarWebhookSecret)) {
     issues.push('TRACCAR_WEBHOOK_SECRET must be changed from the dev default in production.');
   }
-  if (config.adminPassword === 'admin123') {
+  if (config.adminPassword === 'admin123' || KNOWN_PLACEHOLDER_SECRETS.has(config.adminPassword)) {
     issues.push('ADMIN_PASSWORD must be changed from the dev default in production.');
+  }
+  if (config.defaultSafetyPin === '1234') {
+    issues.push('DEFAULT_SAFETY_PIN must be changed from the dev default (1234) in production.');
   }
   if (config.corsOrigin === '*') {
     issues.push('CORS_ORIGIN must list explicit production origins (not "*").');

@@ -85,12 +85,12 @@ app.use(
 
 app.get('/', (req, res) => {
   const accept = req.header('Accept') || '';
+  const host = (req.hostname || 'localhost').replace(/[^a-zA-Z0-9.:-]/g, '');
+  const primaryCorsOrigin = config.corsOrigin.split(',').map((s) => s.trim()).find((s) => /^https?:\/\//i.test(s));
+  const webUrl = config.isProd
+    ? (primaryCorsOrigin || `https://${host.replace(/^api\./i, 'app.')}`)
+    : `http://${host}:3005`;
   if (accept.includes('text/html') && req.query.format !== 'json') {
-    const host = (req.hostname || 'localhost').replace(/[^a-zA-Z0-9.:-]/g, '');
-    const primaryCorsOrigin = config.corsOrigin.split(',').map((s) => s.trim()).find((s) => /^https?:\/\//i.test(s));
-    const webUrl = config.isProd
-      ? (primaryCorsOrigin || `https://${host.replace(/^api\./i, 'app.')}`)
-      : `http://${host}:3005`;
     const webLabel = config.isProd ? webUrl : `${host}:3005`;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.send(`<!doctype html>
@@ -126,7 +126,7 @@ app.get('/', (req, res) => {
     version: '2.1.0',
     protocols: ['AIS140', 'GT06'],
     simulatorEnabled: config.simulatorEnabled,
-    webAppHint: `http://${req.hostname || 'localhost'}:3005`,
+    webAppHint: webUrl,
     docs: '/api/health',
   });
 });

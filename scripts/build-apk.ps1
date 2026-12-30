@@ -29,7 +29,12 @@ Write-Host "Using ANDROID_HOME=$env:ANDROID_HOME" -ForegroundColor Gray
 Write-Host "1/4 Building static Next.js bundle for APK..." -ForegroundColor Green
 Set-Location "$RepoRoot\apps\web"
 $env:NEXT_EXPORT = "true"
-if (-not $env:NEXT_PUBLIC_API_URL) { $env:NEXT_PUBLIC_API_URL = "http://192.168.1.3:4000" }
+# No personal LAN IP is hardcoded: set NEXT_PUBLIC_API_URL to a URL reachable from
+# the phone (this PC's LAN IP for same-WiFi dev, or https://api.<domain> for release).
+if (-not $env:NEXT_PUBLIC_API_URL) {
+  Write-Host "WARNING: NEXT_PUBLIC_API_URL not set - defaulting to http://localhost:4000 (emulator-only). For a physical phone set it to this PC's LAN IP, e.g. http://192.168.1.10:4000" -ForegroundColor Yellow
+  $env:NEXT_PUBLIC_API_URL = "http://localhost:4000"
+}
 npm run build
 if ($LASTEXITCODE -ne 0) { throw "Next.js static export failed" }
 Remove-Item Env:NEXT_EXPORT -ErrorAction SilentlyContinue

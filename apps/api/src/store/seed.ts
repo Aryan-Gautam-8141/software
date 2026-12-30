@@ -107,7 +107,7 @@ function makePlayback(corridor: LatLng[], addressPrefix: string, baseSpeed: numb
   }));
 }
 
-export function createSeedState() {
+function buildDemoSeedState() {
   const nowIso = new Date().toISOString();
   const agoIso = (min: number) => new Date(Date.now() - min * 60 * 1000).toISOString();
   const futureDate = (days: number) => new Date(Date.now() + days * 86400 * 1000).toISOString().slice(0, 10);
@@ -1290,4 +1290,60 @@ export function createSeedState() {
     shareLinks: [] as { token: string; vehicleId: string; regNumber: string; expiresAt: string; url: string }[],
     commandLogs: [] as { id: string; vehicleId: string; regNumber: string; command: string; channel: 'GPRS' | 'SMS'; status: 'ACKED' | 'SENT' | 'REJECTED'; detail: string; createdAt: string }[],
   };
+}
+
+/**
+ * Derive a clean production state from the demo seed: only the root
+ * "VandeTrack HQ" tenant (zero balance/vehicles), the configured Super Admin
+ * user, and the system RBAC roles. Every demo collection is emptied so a
+ * fresh VPS never exposes fake vehicles, invoices, alerts, or coins.
+ * Does not mutate the source demo state.
+ */
+export function toProductionCleanState(demo: ReturnType<typeof buildDemoSeedState>) {
+  const rootTenant = demo.tenants.find((t) => t.id === 't-root') ?? demo.tenants[0];
+  const adminUser = demo.users.find((u) => u.id === 'usr-admin') ?? demo.users[0];
+  return {
+    ...demo,
+    tenants: [
+      {
+        ...rootTenant,
+        coinBalance: 0,
+        alertWalletInr: 0,
+        vehicleCount: 0,
+        gstin: '',
+        phone: '',
+      },
+    ],
+    users: adminUser ? [{ ...adminUser, createdAt: new Date().toISOString() }] : [],
+    drivers: [] as Driver[],
+    geofences: [] as Geofence[],
+    pois: [] as Poi[],
+    vehicles: [] as Vehicle[],
+    devices: [] as DeviceStockItem[],
+    alerts: [] as AlertItem[],
+    alertRules: [] as AlertRule[],
+    unregisteredDevices: [] as UnregisteredDevice[],
+    expenses: [] as VehicleExpense[],
+    outboundWebhooks: [] as OutboundWebhook[],
+    coinTransactions: [] as CoinTransaction[],
+    invoices: [] as Invoice[],
+    jobSheets: [] as JobSheet[],
+    fitmentCertificates: [] as FitmentCertificate[],
+    documents: [] as VehicleDocument[],
+    tickets: [] as SupportTicket[],
+    enquiries: [] as EnquiryLead[],
+    callLogs: [] as CallLog[],
+    announcements: [] as Announcement[],
+    tolls: [] as TollRecord[],
+    roles: demo.roles.map((r) => ({ ...r, userCount: r.id === 'role-admin' ? 1 : 0 })),
+    scheduledReports: [] as ScheduledReport[],
+    shareLinks: [] as typeof demo.shareLinks,
+    commandLogs: [] as typeof demo.commandLogs,
+  };
+}
+
+/** Seed entry point used by the store: demo state for dev, clean state when PRODUCTION_CLEAN_BOOT=true */
+export function createSeedState() {
+  const demo = buildDemoSeedState();
+  return config.productionCleanBoot ? toProductionCleanState(demo) : demo;
 }

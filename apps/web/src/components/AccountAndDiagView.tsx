@@ -25,8 +25,8 @@ import {
 import type { TabKey, Tenant, UnregisteredDevice } from '@/lib/types';
 import {
   apiFetch,
-  DEFAULT_LAN_API_URL,
   getApiUrl,
+  getDefaultLanApiUrl,
   setApiUrl,
   setForceOffline,
   type AuthUser,
@@ -415,7 +415,7 @@ export default function AccountAndDiagView({
             aria-label="Server API URL"
             value={serverInput}
             onChange={(e) => setServerInput(e.target.value)}
-            placeholder="https://api.vandetrack.com or http://192.168.1.3:4000"
+            placeholder="https://api.vandetrack.com or http://<your-lan-pc-ip>:4000"
             className="vt-pill-input flex-1 px-4 py-2 font-mono text-xs text-vt-ink"
           />
           <button
@@ -431,10 +431,10 @@ export default function AccountAndDiagView({
           <button
             type="button"
             disabled={serverBusy}
-            onClick={() => void handleSaveAndConnect(DEFAULT_LAN_API_URL)}
+            onClick={() => void handleSaveAndConnect(getDefaultLanApiUrl())}
             className="rounded-full border border-vt-line bg-vt-surface2 px-3 py-1 text-[11px] font-bold text-vt-ink hover:border-vt-green"
           >
-            LAN PC ({DEFAULT_LAN_API_URL})
+            LAN PC ({getDefaultLanApiUrl()})
           </button>
           <button
             type="button"
