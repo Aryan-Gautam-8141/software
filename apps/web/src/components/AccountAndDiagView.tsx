@@ -93,7 +93,7 @@ export default function AccountAndDiagView({
   isOfflineDemo?: boolean;
   onReconnectServer?: () => void;
   onLogout?: () => void;
-  onOnboardDevice?: (imei: string, regNumber: string, simNumber: string, protocol: 'AIS140' | 'GT06') => Promise<void>;
+  onOnboardDevice?: (imei: string, regNumber: string, simNumber: string, protocol: 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103') => Promise<void>;
 }) {
   const [diag, setDiag] = useState<DiagResult | null>(null);
   const [running, setRunning] = useState(false);

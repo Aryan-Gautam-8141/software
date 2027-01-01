@@ -38,6 +38,13 @@ export const config = {
   directTcpEnabled: process.env.ENABLE_DIRECT_TCP_LISTENER !== 'false',
   ais140Port: Number(process.env.AIS140_PORT || 5170),
   gt06Port: Number(process.env.GT06_PORT || 5023),
+  // Optional compat listeners ported from the live vandetrack-portal prototype
+  // (docs/07 Phase 2). AIS-140/GT06 stay primary; these stay OFF unless enabled,
+  // so they never collide with an existing portal/Traccar listener on the VPS.
+  teltonikaPort: Number(process.env.TELTONIKA_PORT || 8501),
+  teltonikaEnabled: process.env.ENABLE_TELTONIKA_LISTENER === 'true',
+  tk103Port: Number(process.env.TK103_PORT || 8787),
+  tk103Enabled: process.env.ENABLE_TK103_LISTENER === 'true',
 
   // Safety Interlock
   immobilizerOtpRequired: process.env.IMMOBILIZER_OTP_REQUIRED !== 'false',

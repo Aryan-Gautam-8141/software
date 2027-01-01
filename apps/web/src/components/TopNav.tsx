@@ -96,7 +96,7 @@ export default function TopNav({
                 <img
                   src="/images/vandetrack-logo.png"
                   alt={brandName}
-                  className="h-7 w-auto object-contain"
+                  className="h-6 w-auto max-w-[116px] object-contain sm:h-7 sm:max-w-none"
                 />
               </div>
               {brandName !== 'VandeTrack' && (
@@ -105,12 +105,12 @@ export default function TopNav({
             </button>
             <span
               title={wsConnected ? 'Live WebSocket Telemetry Connected' : 'Reconnecting'}
-              className={`hidden items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-extrabold sm:inline-flex ${
+              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-extrabold ${
                 wsConnected ? 'bg-vt-greenSoft text-vt-green' : 'bg-vt-orangeSoft text-vt-orange'
               }`}
             >
               <span className={`h-1.5 w-1.5 rounded-full ${wsConnected ? 'animate-pulse bg-vt-green' : 'bg-vt-orange'}`} />
-              {wsConnected ? 'LIVE' : '...'}
+              <span className="hidden min-[400px]:inline">{wsConnected ? 'LIVE' : 'SYNC'}</span>
             </span>
           </div>
 
@@ -190,19 +190,6 @@ export default function TopNav({
               title="Light / Dark Mode"
             >
               {dark ? <Sun className="h-4 w-4 text-vt-orange" /> : <Moon className="h-4 w-4" />}
-            </button>
-
-            <button
-              onClick={() => onTab('alerts')}
-              className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-vt-line bg-vt-surface2 text-vt-ink transition hover:border-vt-orange lg:hidden"
-              aria-label="Alerts"
-            >
-              <Bell className="h-4 w-4" />
-              {unreadAlerts > 0 && (
-                <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-vt-orange px-1 text-[9px] font-bold text-white">
-                  {unreadAlerts > 99 ? '99+' : unreadAlerts}
-                </span>
-              )}
             </button>
 
             <button

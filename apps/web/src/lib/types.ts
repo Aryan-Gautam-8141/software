@@ -410,7 +410,7 @@ export interface AlertPreferences {
 
 export interface UnregisteredDevice {
   imei: string;
-  protocol: 'AIS140' | 'GT06';
+  protocol: 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103';
   remoteIp: string;
   packetCount: number;
   lastLat?: number;

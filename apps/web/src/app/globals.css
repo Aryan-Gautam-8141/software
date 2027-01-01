@@ -84,7 +84,23 @@ html.dark {
 body {
   background-color: var(--vt-bg);
   color: var(--vt-ink);
+  min-height: 100dvh;
+  overflow-x: clip;
+  -webkit-tap-highlight-color: transparent;
   transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+button,
+a,
+select,
+input,
+textarea,
+label {
+  touch-action: manipulation;
 }
 
 @layer components {

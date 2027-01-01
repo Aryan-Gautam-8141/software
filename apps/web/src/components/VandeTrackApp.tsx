@@ -122,6 +122,7 @@ export default function VandeTrackApp() {
   });
 
   const [selectedVehicleId, setSelectedVehicleId] = useState<string | null>(null);
+  const [drawerPeek, setDrawerPeek] = useState(false);
   const [selectedPeriodStats, setSelectedPeriodStats] = useState<PeriodStats | null>(null);
   const [pendingReportKey, setPendingReportKey] = useState<string | null>(null);
   const [pendingReportVehicleId, setPendingReportVehicleId] = useState<string | null>(null);
@@ -853,14 +854,16 @@ export default function VandeTrackApp() {
           <div className="mx-auto max-w-[1600px] pb-16 md:p-3 md:pb-3">
             <div className={`grid grid-cols-1 gap-3 ${selectedVehicle ? 'lg:grid-cols-[470px_1fr]' : ''}`}>
               {selectedVehicle && (
-                <div className="order-2 h-[65vh] lg:order-1 lg:h-[calc(100vh-84px)]">
+                <div className={`order-2 lg:order-1 ${drawerPeek ? 'h-auto' : 'h-[65vh]'} lg:h-[calc(100vh-84px)]`}>
                   <LiveDrawer
                     vehicle={selectedVehicle}
+                    onPeekChange={setDrawerPeek}
                     periodStats={selectedPeriodStats}
                     onClose={() => {
                       setSelectedVehicleId(null);
                       setSelectedPeriodStats(null);
                       setPlaybackVehicle(null);
+                      setDrawerPeek(false);
                     }}
                     onPlayback={(v) => void handleOpenPlayback(v)}
                     onImmobilize={(v) => {

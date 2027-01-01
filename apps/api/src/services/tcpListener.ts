@@ -9,6 +9,9 @@ import {
   extractLineFrames,
   parseAis140Line,
   parseGt06Frame,
+  parseTk103Line,
+  extractTeltonikaFrames,
+  extractTk103Frames,
   type SupportedProtocol,
 } from './protocolParsers.js';
 import { ingestTelemetry, recordUnregisteredDevice } from './telemetryPipeline.js';
@@ -75,6 +78,16 @@ export function sendCommandToDeviceSocket(imei: string, commandText: string): { 
       entry.socket.write(buf);
       return { sent: true, detail: `GT06 0x80 command "${commandText}" sent on live TCP socket` };
     }
+    if (entry.protocol === 'TELTONIKA') {
+      return {
+        sent: false,
+        detail: `Teltonika downlink "${commandText}" needs SMS/GPRS codec command — not sent over TCP (data-only listener)`,
+      };
+    }
+    if (entry.protocol === 'TK103') {
+      entry.socket.write(`${commandText};`);
+      return { sent: true, detail: `TK103 command "${commandText}" sent on live TCP socket` };
+    }
     entry.socket.write(`${commandText}\r\n`);
     return { sent: true, detail: `AIS-140 command "${commandText}" sent on live TCP socket` };
   } catch (err) {
@@ -102,6 +115,8 @@ export function getListenerInfo() {
   return {
     directTcpEnabled: config.directTcpEnabled,
     traccarEnabled: config.traccarEnabled,
+    teltonikaEnabled: config.teltonikaEnabled,
+    tk103Enabled: config.tk103Enabled,
     lanAddresses: getLanAddresses(),
     apiPort: config.port,
     ports: portStatuses,
@@ -142,6 +157,13 @@ export function startGpsTcpListeners(io: SocketServer) {
     { protocol: 'AIS140', label: 'AIS-140 / VandeTrack VT-140 / NavIC', port: config.ais140Port },
     { protocol: 'GT06', label: 'Concox / GT06 / Wetrack', port: config.gt06Port },
   ];
+  // Optional compat listeners (portal Phase 2) — off by default, never steal a port from an existing deployment
+  if (config.teltonikaEnabled) {
+    specs.push({ protocol: 'TELTONIKA', label: 'Teltonika Codec 8/8E (compat)', port: config.teltonikaPort });
+  }
+  if (config.tk103Enabled) {
+    specs.push({ protocol: 'TK103', label: 'Coban / TK103 (compat)', port: config.tk103Port });
+  }
 
   for (const spec of specs) {
     const status: ListenerPortStatus = {
@@ -264,6 +286,139 @@ export function startGpsTcpListeners(io: SocketServer) {
                   });
                 }
               }
+            }
+          }
+        } else if (spec.protocol === 'TELTONIKA') {
+          const { frames, remainder } = extractTeltonikaFrames(acc);
+          acc = remainder;
+
+          for (const parsed of frames) {
+            if (parsed.imei) {
+              sessionImei = parsed.imei;
+              activeDeviceSockets.set(sessionImei, { protocol: 'TELTONIKA', socket });
+            }
+            if (parsed.ackBuf) socket.write(parsed.ackBuf);
+
+            const rec: RawGpsPacket = {
+              id: `pkt-${crypto.randomUUID().slice(0, 12)}`,
+              protocol: 'TELTONIKA',
+              port: spec.port,
+              remoteIp,
+              byteLength: 0,
+              hexPreview: (parsed.rawHex || '').slice(0, 180),
+              asciiPreview: '',
+              imei: sessionImei,
+              parsed: {
+                kind: parsed.kind,
+                lat: parsed.lat,
+                lng: parsed.lng,
+                speedKmph: parsed.speedKmph,
+                heading: parsed.heading,
+                ignition: parsed.ignition,
+                gpsValid: parsed.gpsValid,
+                note: parsed.note,
+              },
+              receivedAt: nowIso,
+            };
+            recordPacket(io, status, rec);
+
+            if (sessionImei && parsed.kind === 'LOGIN') {
+              const known = state.vehicles.some((v) => v.imei === sessionImei);
+              if (!known) {
+                recordUnregisteredDevice({
+                  imei: sessionImei,
+                  source: 'HARDWARE',
+                  protocol: 'TELTONIKA',
+                  remoteIp,
+                  lat: typeof parsed.lat === 'number' ? parsed.lat : 0,
+                  lng: typeof parsed.lng === 'number' ? parsed.lng : 0,
+                });
+              }
+            }
+
+            if (sessionImei && parsed.kind === 'POSITION' && typeof parsed.lat === 'number' && typeof parsed.lng === 'number') {
+              ingestTelemetry(io, {
+                imei: sessionImei,
+                source: 'HARDWARE',
+                protocol: 'TELTONIKA',
+                remoteIp,
+                lat: parsed.lat,
+                lng: parsed.lng,
+                speedKmph: parsed.speedKmph,
+                heading: parsed.heading,
+                ignition: parsed.ignition,
+                satellites: parsed.satellites,
+                recordedAt: parsed.recordedAt,
+                rawPayload: parsed.rawHex,
+              });
+            }
+          }
+        } else if (spec.protocol === 'TK103') {
+          const { lines, remainder } = extractTk103Frames(acc);
+          acc = remainder;
+
+          for (const line of lines) {
+            const parsed = parseTk103Line(line);
+            if (!parsed) continue;
+            if (parsed.imei) {
+              sessionImei = parsed.imei;
+              activeDeviceSockets.set(sessionImei, { protocol: 'TK103', socket });
+            }
+            if (parsed.ack) socket.write(parsed.ack);
+
+            const rec: RawGpsPacket = {
+              id: `pkt-${crypto.randomUUID().slice(0, 12)}`,
+              protocol: 'TK103',
+              port: spec.port,
+              remoteIp,
+              byteLength: Buffer.byteLength(line),
+              hexPreview: Buffer.from(line).toString('hex').toUpperCase().slice(0, 120),
+              asciiPreview: line.slice(0, 180),
+              imei: parsed.imei || sessionImei,
+              parsed: {
+                kind: parsed.kind,
+                lat: parsed.lat,
+                lng: parsed.lng,
+                speedKmph: parsed.speedKmph,
+                heading: parsed.heading,
+                ignition: parsed.ignition,
+                gpsValid: parsed.gpsValid,
+                note: parsed.note,
+              },
+              receivedAt: nowIso,
+            };
+            recordPacket(io, status, rec);
+
+            const activeImei = parsed.imei || sessionImei;
+            if (!activeImei) continue;
+
+            if (parsed.kind === 'LOGIN') {
+              const known = state.vehicles.some((v) => v.imei === activeImei);
+              if (!known) {
+                recordUnregisteredDevice({
+                  imei: activeImei,
+                  source: 'HARDWARE',
+                  protocol: 'TK103',
+                  remoteIp,
+                  lat: typeof parsed.lat === 'number' ? parsed.lat : 0,
+                  lng: typeof parsed.lng === 'number' ? parsed.lng : 0,
+                });
+              }
+            }
+
+            if (parsed.kind === 'POSITION' && typeof parsed.lat === 'number' && typeof parsed.lng === 'number') {
+              ingestTelemetry(io, {
+                imei: activeImei,
+                source: 'HARDWARE',
+                protocol: 'TK103',
+                remoteIp,
+                lat: parsed.lat,
+                lng: parsed.lng,
+                speedKmph: parsed.speedKmph,
+                heading: parsed.heading,
+                ignition: parsed.ignition,
+                rawPayload: line,
+              });
             }
           }
         } else if (spec.protocol === 'AIS140') {

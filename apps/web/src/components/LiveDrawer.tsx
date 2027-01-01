@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import type { Vehicle } from '@/lib/types';
 import { formatAgo, formatMinutes, statusBgClass } from '@/lib/format';
+import VehicleStateIcon from './VehicleStateIcon';
 
 interface LiveDrawerProps {
   vehicle: Vehicle;
@@ -43,6 +44,7 @@ interface LiveDrawerProps {
   onToggleSafeParking: (v: Vehicle) => void;
   onOpenGeofences: () => void;
   onLocateVehicle?: (v: Vehicle) => void;
+  onPeekChange?: (peek: boolean) => void;
 }
 
 function formatIstDateKey(dt: Date): string {
@@ -102,15 +104,24 @@ export default function LiveDrawer({
   onToggleSafeParking,
   onOpenGeofences,
   onLocateVehicle,
+  onPeekChange,
   onSelectDate,
 }: LiveDrawerProps & { periodStats?: PeriodStats | null; onSelectDate?: (isoDate: string) => void }) {
   const datePills = useMemo(() => getRollingDatePills(), []);
   const [activeDate, setActiveDate] = useState(datePills[0].iso);
+  const [mobileMinimized, setMobileMinimized] = useState(false);
+  const toggleMobilePeek = () => {
+    const next = !mobileMinimized;
+    setMobileMinimized(next);
+    onPeekChange?.(next);
+  };
 
   // Reset selected historical date whenever switching to a different vehicle (prevents cross-vehicle stat mixing!)
   useEffect(() => {
     setActiveDate(datePills[0].iso);
-  }, [vehicle.id, datePills]);
+    setMobileMinimized(false);
+    onPeekChange?.(false);
+  }, [vehicle.id, datePills, onPeekChange]);
 
   const tel = vehicle.telemetry;
   const isTodaySelected = activeDate === datePills[0].iso;
@@ -165,44 +176,61 @@ export default function LiveDrawer({
   ];
 
   return (
-    <div className="flex h-full flex-col overflow-hidden rounded-t-3xl border border-vt-line bg-vt-bg shadow-2xl lg:rounded-2xl">
+    <div className="flex h-full max-h-[inherit] flex-col overflow-hidden rounded-t-3xl border border-vt-line bg-vt-bg shadow-2xl lg:rounded-2xl">
       {/* VandeTrack Solid Green Sub-Header */}
-      <div className="flex items-center justify-between gap-2 bg-vt-green px-4 py-3 text-white">
-        <div className="flex min-w-0 items-center gap-2">
-          <button onClick={onClose} className="flex min-w-0 items-center gap-2 text-sm font-bold hover:opacity-90">
-            <ArrowLeft className="h-4 w-4 shrink-0" />
-            <span className="truncate">Live · {vehicle.regNumber}</span>
-          </button>
-          {onLocateVehicle && (
+      <div className="flex flex-col bg-vt-green text-white">
+        <div className="flex justify-center pt-1.5 lg:hidden">
+          <button
+            type="button"
+            onClick={toggleMobilePeek}
+            aria-label={mobileMinimized ? 'Expand vehicle details' : 'Minimize vehicle details'}
+            className="h-1.5 w-12 rounded-full bg-white/40"
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2 px-4 py-2.5 lg:py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <button onClick={onClose} className="flex min-w-0 items-center gap-2 text-sm font-bold hover:opacity-90">
+              <ArrowLeft className="h-4 w-4 shrink-0" />
+              <span className="truncate">Live · {vehicle.regNumber}</span>
+            </button>
+            {onLocateVehicle && (
+              <button
+                type="button"
+                onClick={() => onLocateVehicle(vehicle)}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/20 text-white transition hover:bg-white/30"
+                title="Jump to Vehicle Current Location"
+                aria-label="Current Location"
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {vehicle.isAis140 && (
+              <span className="hidden items-center gap-1 rounded-full bg-vt-orange px-2 py-0.5 text-[10px] font-bold text-white sm:flex">
+                <ShieldCheck className="h-3 w-3" /> AIS-140
+              </span>
+            )}
             <button
               type="button"
-              onClick={() => onLocateVehicle(vehicle)}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/20 text-white transition hover:bg-white/30"
-              title="Jump to Vehicle Current Location"
-              aria-label="Current Location"
+              onClick={toggleMobilePeek}
+              className="rounded-full bg-white/15 px-2.5 py-1 text-[10px] font-bold hover:bg-white/25 lg:hidden"
             >
-              <Crosshair className="h-3.5 w-3.5" />
+              {mobileMinimized ? 'Expand' : 'Peek Map'}
             </button>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {vehicle.isAis140 && (
-            <span className="flex items-center gap-1 rounded-full bg-vt-orange px-2 py-0.5 text-[10px] font-bold text-white">
-              <ShieldCheck className="h-3 w-3" /> AIS-140
-            </span>
-          )}
-          <button
-            onClick={() => onPing(vehicle.id)}
-            className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15 hover:bg-white/25"
-            title="Quick Ping Refresh"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </button>
+            <button
+              onClick={() => onPing(vehicle.id)}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15 hover:bg-white/25"
+              title="Quick Ping Refresh"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Scrollable Body */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-3">
+      <div className={`${mobileMinimized ? 'hidden lg:block' : ''} flex-1 space-y-3 overflow-y-auto overscroll-contain p-3`}>
         {/* Top Live Summary Card (Fleettrack style with REC, ODO, Freshness Pill) */}
         <div className="vt-card relative p-3.5">
           <div className="flex items-start justify-between gap-2">
@@ -247,6 +275,9 @@ export default function LiveDrawer({
               <span className="inline-block rounded-lg bg-[#212121] px-2 py-1 font-display text-[11px] font-bold text-white">
                 {formatAgo(vehicle.lastUpdate)}
               </span>
+              <div className="mt-2 rounded-xl bg-white p-1 shadow-sm">
+                <VehicleStateIcon vehicle={vehicle} size={88} />
+              </div>
             </div>
           </div>
 
@@ -292,14 +323,14 @@ export default function LiveDrawer({
             </button>
             <button
               onClick={() => onToggleSafeParking(vehicle)}
-              className={`flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-bold transition hover:opacity-90 ${
+              className={`flex flex-col items-center gap-1 whitespace-nowrap rounded-xl py-2 text-[10px] font-bold transition hover:opacity-90 ${
                 vehicle.safeParking.enabled
                   ? 'bg-vt-orange text-white'
                   : 'bg-vt-orangeSoft text-[#9a4600] dark:text-[#ffb066]'
               }`}
             >
               <ParkingSquare className="h-4 w-4" />
-              {vehicle.safeParking.enabled ? 'Parked ON' : 'Safe Park'}
+              {vehicle.safeParking.enabled ? 'Parked ON' : 'Parking'}
             </button>
           </div>
         </div>

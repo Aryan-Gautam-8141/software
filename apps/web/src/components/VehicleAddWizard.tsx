@@ -68,10 +68,16 @@ function suggestRtoFromReg(reg: string): string {
   return m ? `${m[1].slice(0, 2)}-${m[1].slice(2)}` : '';
 }
 
-const DEFAULT_DEVICE_MODELS: Record<'AIS140' | 'GT06', string> = {
+const DEFAULT_DEVICE_MODELS: Record<'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103', string> = {
   AIS140: 'VandeTrack VT-140 (AIS-140)',
   GT06: 'Concox GT06N',
+  TELTONIKA: 'Teltonika FMB120',
+  TK103: 'Coban TK103',
 };
+
+function protocolPort(p: string): string {
+  return p === 'AIS140' ? '5170' : p === 'GT06' ? '5023' : p === 'TELTONIKA' ? '8501' : p === 'TK103' ? '8787' : '—';
+}
 
 const KNOWN_DEFAULT_MODELS = new Set<string>(Object.values(DEFAULT_DEVICE_MODELS));
 
@@ -82,6 +88,8 @@ const DEVICE_MODEL_PRESETS = [
   'Concox GT06N',
   'Concox WeTrack2',
   'Concox AT4',
+  'Teltonika FMB120',
+  'Coban TK103',
 ];
 
 function isLuhnValidImei(imei: string): boolean {
@@ -102,7 +110,7 @@ interface StockDevice {
   id: string;
   tenantId: string;
   imei: string;
-  protocol: 'AIS140' | 'GT06';
+  protocol: 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103';
   deviceModel: string;
   vtsNumber?: string;
   iccid?: string;
@@ -288,7 +296,7 @@ export default function VehicleAddWizard({
   // Step 2: Add Device (AIS-140 / GT06 strictly)
   const initialDevice = {
     imei: '',
-    protocol: 'AIS140' as 'AIS140' | 'GT06',
+    protocol: 'AIS140' as 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103',
     deviceModel: 'VandeTrack VT-140 (AIS-140)',
     vtsNumber: '',
     iccid: '',
@@ -325,7 +333,7 @@ export default function VehicleAddWizard({
   const [rtoTouched, setRtoTouched] = useState(false);
   const [inlineDev, setInlineDev] = useState({
     imei: '',
-    protocol: 'AIS140' as 'AIS140' | 'GT06',
+    protocol: 'AIS140' as 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103',
     simNumber: '',
     simProvider: 'Airtel IoT' as 'Airtel IoT' | 'Jio' | 'Vi' | 'BSNL',
     simApn: 'airteliot.com',
@@ -857,7 +865,7 @@ export default function VehicleAddWizard({
   };
 
   const handlePickUnregisteredDevice = (u: UnregisteredDevice) => {
-    const proto = u.protocol === 'GT06' ? 'GT06' : 'AIS140';
+    const proto = u.protocol === 'GT06' || u.protocol === 'TELTONIKA' || u.protocol === 'TK103' ? u.protocol : 'AIS140';
     setDev((prev) => ({
       ...prev,
       imei: u.imei.replace(/\D/g, '').slice(0, 15),
@@ -939,7 +947,7 @@ export default function VehicleAddWizard({
 
     let imei = '';
     let simNumber = '';
-    let protocol: 'AIS140' | 'GT06' = 'AIS140';
+    let protocol: 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103' = 'AIS140';
     let deviceModel: string | undefined;
     let vtsNumber: string | undefined;
     let iccid: string | undefined;
@@ -1804,7 +1812,7 @@ export default function VehicleAddWizard({
                                 : 'bg-vt-surface2 text-vt-muted'
                             }`}
                           >
-                            {d.protocol} :{d.protocol === 'AIS140' ? '5170' : '5023'}
+                            {d.protocol} :{protocolPort(d.protocol)}
                           </span>
                           <span className="text-[10px] font-semibold text-vt-muted">
                             {tenantNameById.get(d.tenantId) || d.tenantId}
@@ -1849,7 +1857,7 @@ export default function VehicleAddWizard({
                   <Cpu className="h-3.5 w-3.5" /> Hardware &amp; Protocol Configuration
                 </span>
                 <span className="rounded-full border border-vt-line bg-vt-card px-2 py-0.5 font-mono text-[10px] font-bold text-vt-ink">
-                  TCP :{dev.protocol === 'AIS140' ? '5170' : '5023'}
+                  TCP :{protocolPort(dev.protocol)}
                 </span>
               </div>
 
@@ -1928,6 +1936,8 @@ export default function VehicleAddWizard({
                   >
                     <option value="AIS140">AIS-140 / NavIC (TCP :5170)</option>
                     <option value="GT06">Concox / GT06 / Wetrack (TCP :5023)</option>
+                    <option value="TELTONIKA">Teltonika FMB120 (TCP :8501, compat)</option>
+                    <option value="TK103">Coban TK103 (TCP :8787, compat)</option>
                   </WizardSelect>
                 </div>
 
@@ -2468,6 +2478,8 @@ export default function VehicleAddWizard({
                       >
                         <option value="AIS140">AIS-140 (:5170)</option>
                         <option value="GT06">GT06 (:5023)</option>
+                        <option value="TELTONIKA">Teltonika (:8501)</option>
+                        <option value="TK103">TK103 (:8787)</option>
                       </WizardSelect>
                     </div>
                     <div>

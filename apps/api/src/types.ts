@@ -120,7 +120,7 @@ export interface Vehicle {
   groupName: string;
   imei: string;
   vtsNumber?: string;
-  protocol: 'GT06' | 'AIS140' | 'OBD' | 'DASHCAM';
+  protocol: 'GT06' | 'AIS140' | 'OBD' | 'DASHCAM' | 'TELTONIKA' | 'TK103';
   deviceModel: string;
   isAis140: boolean;
   hasNavic: boolean;
@@ -459,7 +459,7 @@ export interface AlertPreferences {
 
 export interface UnregisteredDevice {
   imei: string;
-  protocol: 'AIS140' | 'GT06';
+  protocol: 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103';
   remoteIp: string;
   packetCount: number;
   lastLat?: number;
@@ -473,7 +473,7 @@ export interface DeviceStockItem {
   id: string;
   tenantId: string;
   imei: string;
-  protocol: 'AIS140' | 'GT06';
+  protocol: 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103';
   deviceModel: string;
   vtsNumber?: string;
   iccid?: string;

@@ -12,9 +12,13 @@ import {
   crcItu,
   extractGt06Frames,
   extractLineFrames,
+  extractTeltonikaFrames,
+  extractTk103Frames,
   parseAis140Line,
   parseCoord,
   parseGt06Frame,
+  parseTeltonikaPacket,
+  parseTk103Line,
 } from '../services/protocolParsers.js';
 import { toCsv } from '../services/reports.js';
 import { ingestTelemetry } from '../services/telemetryPipeline.js';
@@ -243,11 +247,12 @@ test('CSV formula injection neutralization', () => {
   assert.ok(csv.includes('"-12.5"'));
 });
 
-test('Zero Teltonika or TK103 protocols exposed by listener or Traccar client', async () => {
+test('Teltonika/TK103 compat listeners stay off unless explicitly enabled (Phase 2)', async () => {
   const info = getListenerInfo();
-  const json = JSON.stringify(info).toLowerCase();
-  assert.equal(json.includes('teltonika'), false);
-  assert.equal(json.includes('tk103'), false);
+  assert.equal(info.teltonikaEnabled, false);
+  assert.equal(info.tk103Enabled, false);
+  assert.equal(info.ports.some((p) => p.protocol === 'TELTONIKA'), false);
+  assert.equal(info.ports.some((p) => p.protocol === 'TK103'), false);
 
   const trc = await checkTraccarHealth();
   const trcJson = JSON.stringify(trc).toLowerCase();
@@ -537,6 +542,202 @@ test('Watchdog scheduler, document status, overnight window, and DRY_RUN notific
   assert.equal(delivery.length, 2);
   assert.equal(delivery[0].status, 'DRY_RUN');
   assert.equal(delivery[1].status, 'DRY_RUN');
+});
+
+
+// ── Phase 2 compat protocols (portal port): Teltonika Codec 8/8E + Coban TK103 ──
+function buildTeltonikaAvl(options: {
+  codec?: 0x08 | 0x8e;
+  lat: number;
+  lng: number;
+  speed: number;
+  heading: number;
+  sats?: number;
+  ignition?: boolean;
+  timestampMs?: number;
+}): Buffer {
+  const codec = options.codec ?? 0x08;
+  const is8e = codec === 0x8e;
+  const countBytes = is8e ? 2 : 1;
+  const rec = Buffer.alloc(48);
+  rec.writeBigUInt64BE(BigInt(options.timestampMs ?? Date.now()), 0);
+  rec.writeInt32BE(Math.round(options.lng * 1e7), 9);
+  rec.writeInt32BE(Math.round(options.lat * 1e7), 13);
+  rec.writeUInt16BE(options.heading, 19);
+  rec.writeUInt8(options.sats ?? 8, 21);
+  rec.writeUInt16BE(options.speed, 22);
+  let pos = 24;
+  const u16 = (v: number) => { rec.writeUInt16BE(v, pos); pos += 2; };
+  const u8 = (v: number) => { rec.writeUInt8(v, pos); pos += 1; };
+  if (is8e) { u16(0); u16(1); } else { u8(0); u8(1); }
+  // 1-byte values: IO 239 (ignition)
+  if (is8e) u16(1); else u8(1);
+  if (is8e) u16(239); else u8(239);
+  u8(options.ignition === false ? 0 : 1);
+  // 2-byte values: none
+  if (is8e) u16(0); else u8(0);
+  // 4-byte values: none
+  if (is8e) u16(0); else u8(0);
+  // 8-byte values: none
+  if (is8e) u16(0); else u8(0);
+  // Codec 8E extended IO
+  if (is8e) u16(0);
+  const body = Buffer.alloc(1 + countBytes + rec.length + countBytes);
+  let p = 0;
+  body.writeUInt8(codec, p); p += 1;
+  if (is8e) { body.writeUInt16BE(1, p); p += 2; } else { body.writeUInt8(1, p); p += 1; }
+  rec.copy(body, p); p += rec.length;
+  if (is8e) { body.writeUInt16BE(1, p); p += 2; } else { body.writeUInt8(1, p); p += 1; }
+  // Frame: preamble(4) + dataLen(4, excludes CRC) + body + CRC(4 zero placeholder — parser ignores it)
+  const frame = Buffer.alloc(12 + body.length);
+  frame.writeUInt32BE(0, 0);
+  frame.writeUInt32BE(body.length, 4);
+  body.copy(frame, 8);
+  return frame;
+}
+
+test('regression #20: Teltonika IMEI handshake + Codec 8/8E AVL parse (portal port)', async () => {
+  const imei = '356938035643809';
+  const handshake = Buffer.concat([Buffer.from([0x00, 0x0f]), Buffer.from(imei, 'ascii')]);
+  assert.deepEqual(parseTeltonikaPacket(handshake).map((f) => f.kind), ['LOGIN']);
+  assert.equal(parseTeltonikaPacket(handshake)[0].imei, imei);
+
+  const pts = { lat: 21.1702, lng: 72.8311, speed: 42, heading: 90, sats: 9, ignition: true };
+  for (const codec of [0x08, 0x8e] as const) {
+    const frames = parseTeltonikaPacket(buildTeltonikaAvl({ codec, ...pts }));
+    assert.equal(frames.length, 1, `codec ${codec.toString(16)} should parse`);
+    const f = frames[0];
+    assert.equal(f.protocol, 'TELTONIKA');
+    assert.equal(f.kind, 'POSITION');
+    assert.ok(Math.abs((f.lat ?? 0) - pts.lat) < 1e-6, `lat ${f.lat}`);
+    assert.ok(Math.abs((f.lng ?? 0) - pts.lng) < 1e-6, `lng ${f.lng}`);
+    assert.equal(f.speedKmph, pts.speed);
+    assert.equal(f.heading, pts.heading);
+    assert.equal(f.satellites, pts.sats);
+    assert.equal(f.ignition, true);
+    assert.ok(f.ackBuf && f.ackBuf.readUInt32BE(0) === 1, 'ackBuf must carry record count BE32');
+    assert.ok(f.recordedAt, 'timestamp should decode to ISO');
+  }
+
+  // streaming extractor: two concatenated AVL frames
+  const both = Buffer.concat([
+    buildTeltonikaAvl({ codec: 0x08, ...pts }),
+    buildTeltonikaAvl({ codec: 0x08, ...pts, speed: 10 }),
+  ]);
+  const { frames, remainder } = extractTeltonikaFrames(both);
+  assert.equal(frames.length, 2);
+  assert.equal(remainder.length, 0);
+  assert.equal(frames[1].speedKmph, 10);
+});
+
+test('regression #21: Coban TK103 login/heartbeat/location parse (portal port)', async () => {
+  const login = parseTk103Line('##,imei:356938035643809,A');
+  assert.equal(login?.kind, 'LOGIN');
+  assert.equal(login?.ack, 'LOAD');
+
+  const hb = parseTk103Line('356938035643809');
+  assert.equal(hb?.kind, 'HEARTBEAT');
+  assert.equal(hb?.ack, 'ON');
+
+  const loc = parseTk103Line(
+    '356938035643809,imei:356938035643809,A,2110.2120,N,07249.8660,E,22.5,90.0,021126,,,acc on,,N*40;'
+  );
+  assert.equal(loc?.kind, 'POSITION');
+  assert.ok(Math.abs((loc?.lat ?? 0) - 21.1702) < 0.01, `lat ${loc?.lat}`);
+  assert.ok(Math.abs((loc?.lng ?? 0) - 72.8311) < 0.01, `lng ${loc?.lng}`);
+  assert.ok(Math.abs((loc?.speedKmph ?? 0) - 41.7) < 0.1, `knots->kmph ${loc?.speedKmph}`);
+  assert.equal(loc?.heading, 90);
+  assert.equal(loc?.ignition, true);
+  assert.equal(loc?.ack, 'ON');
+
+  const { lines, remainder } = extractTk103Frames(
+    Buffer.from('356938035643809;##,imei:356938035643809,A;partial-no-semicolon')
+  );
+  assert.equal(lines.length, 2);
+  assert.equal(remainder.toString(), 'partial-no-semicolon');
+});
+
+test('Phase 2 live TCP loop: Teltonika handshake+AVL ack, TK103 LOAD/ON acks, honest Teltonika downlink guard', async () => {
+  const prev = {
+    teltonikaPort: config.teltonikaPort,
+    tk103Port: config.tk103Port,
+    teltonikaEnabled: config.teltonikaEnabled,
+    tk103Enabled: config.tk103Enabled,
+    directTcpEnabled: config.directTcpEnabled,
+    traccarEnabled: config.traccarEnabled,
+  };
+  config.teltonikaPort = 18501;
+  config.tk103Port = 18787;
+  config.teltonikaEnabled = true;
+  config.tk103Enabled = true;
+  config.directTcpEnabled = true;
+  config.traccarEnabled = false;
+
+  const { io } = makeMockIo();
+  startGpsTcpListeners(io);
+  await new Promise((r) => setTimeout(r, 200));
+
+  try {
+    const imei = state.vehicles[0].imei;
+
+    // 1. Teltonika: IMEI handshake -> 0x01, then AVL -> 4-byte BE count ack; downlink must honestly refuse
+    let ttCmd: { sent: boolean; detail: string } | undefined;
+    const tt = await new Promise<Buffer>((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: 18501 });
+      const chunks: Buffer[] = [];
+      sock.on('connect', () => {
+        sock.write(Buffer.concat([Buffer.from([0x00, 0x0f]), Buffer.from(imei, 'ascii')]));
+        setTimeout(() => sock.write(buildTeltonikaAvl({ codec: 0x08, lat: 21.1702, lng: 72.8311, speed: 42, heading: 90, sats: 9 })), 80);
+      });
+      sock.on('data', (d) => {
+        chunks.push(d);
+        const total = Buffer.concat(chunks);
+        if (total.length >= 5) {
+          ttCmd = sendCommandToDeviceSocket(imei, 'setdigout 1');
+          sock.destroy();
+          resolve(total);
+        }
+      });
+      sock.on('error', reject);
+      setTimeout(() => { sock.destroy(); reject(new Error('Teltonika loopback timed out')); }, 5000);
+    });
+    assert.equal(tt[0], 0x01);
+    assert.equal(tt.readUInt32BE(1), 1);
+    assert.equal(ttCmd?.sent, false);
+    assert.ok(ttCmd?.detail.includes('SMS'), `expected honest SMS notice, got: ${ttCmd?.detail}`);
+
+    // 2. TK103: login -> LOAD, location -> ON, downlink command over live socket succeeds
+    let tkCmdSent = false;
+    const tk = await new Promise<string>((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: 18787 });
+      let buf = '';
+      sock.on('connect', () => {
+        sock.write(`##,imei:${imei},A;`);
+        setTimeout(() => {
+          sock.write(`${imei},imei:${imei},A,2110.2120,N,07249.8660,E,22.5,90.0,021126,,,acc on,,N*40;`);
+          const res = sendCommandToDeviceSocket(imei, 'MOTOR OFF');
+          tkCmdSent = res.sent;
+        }, 80);
+      });
+      sock.on('data', (d) => {
+        buf += d.toString();
+        if (buf.includes('LOAD') && buf.includes('ON')) { sock.destroy(); resolve(buf); }
+      });
+      sock.on('error', reject);
+      setTimeout(() => { sock.destroy(); reject(new Error('TK103 loopback timed out')); }, 5000);
+    });
+    assert.ok(tk.includes('LOAD'));
+    assert.ok(tk.includes('ON'));
+    assert.equal(tkCmdSent, true);
+  } finally {
+    await stopGpsTcpListeners();
+    config.teltonikaPort = prev.teltonikaPort;
+    config.tk103Port = prev.tk103Port;
+    config.teltonikaEnabled = prev.teltonikaEnabled;
+    config.tk103Enabled = prev.tk103Enabled;
+    config.directTcpEnabled = prev.directTcpEnabled;
+    config.traccarEnabled = prev.traccarEnabled;
+  }
 });
 
 test('Live TCP socket loop: GT06 login ACK + outbound 0x80 relay command + AIS-140 unknown IMEI queue', async () => {

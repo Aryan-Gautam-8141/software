@@ -193,10 +193,10 @@ export function QuickActionSheetModal({
 
   return (
     <div
-      className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[1100] flex items-end justify-center bg-black/50 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
-      <div className="vt-card w-full max-w-sm p-5" onClick={(e) => e.stopPropagation()}>
+      <div className="vt-card pb-safe max-h-[92dvh] w-full max-w-sm overflow-y-auto rounded-b-none rounded-t-3xl p-5 sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="mb-4 text-center">
           <div className="font-display text-base font-extrabold text-vt-ink">{vehicle.regNumber}</div>
           <div className="text-xs text-vt-muted">{vehicle.alias}</div>
@@ -290,10 +290,10 @@ export function SafeParkingModal({
 
   return (
     <div
-      className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[1100] flex items-end justify-center bg-black/55 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
-      <form onSubmit={handleSubmit} className="vt-card w-full max-w-md space-y-4 p-5" onClick={(e) => e.stopPropagation()}>
+      <form onSubmit={handleSubmit} className="vt-card pb-safe max-h-[92dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-b-none rounded-t-3xl p-5 sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-vt-line pb-2.5">
           <div className="flex items-center gap-2">
             <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-vt-orangeSoft text-vt-orange">
@@ -446,10 +446,10 @@ export function ImmobilizerModal({
 
   return (
     <div
-      className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[1100] flex items-end justify-center bg-black/55 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
-      <form onSubmit={submit} className="vt-card w-full max-w-md p-5" onClick={(e) => e.stopPropagation()}>
+      <form onSubmit={submit} className="vt-card pb-safe max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-b-none rounded-t-3xl p-5 sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 font-display text-base font-bold text-vt-ink">
             {locking ? (
@@ -594,10 +594,10 @@ export function ShareLinkModal({
 
   return (
     <div
-      className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[1100] flex items-end justify-center bg-black/50 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
-      <div className="vt-card w-full max-w-md p-5" onClick={(e) => e.stopPropagation()}>
+      <div className="vt-card pb-safe max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-b-none rounded-t-3xl p-5 sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <h3 className="font-display text-base font-bold text-vt-ink">Share Live Link · {vehicle.regNumber}</h3>
           <button type="button" onClick={onClose} aria-label="Close Live Share modal">
@@ -718,11 +718,11 @@ export function AddVehicleModal({
 
   return (
     <div
-      className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/55 p-3 backdrop-blur-sm"
+      className="fixed inset-0 z-[1100] flex items-end justify-center bg-black/55 p-0 backdrop-blur-sm sm:items-center sm:p-3"
       onClick={onClose}
     >
       <div
-        className="vt-card flex h-[88vh] max-h-[780px] w-full max-w-5xl flex-col overflow-hidden p-5"
+        className="vt-card pb-safe flex h-[92dvh] max-h-[820px] w-full max-w-5xl flex-col overflow-hidden rounded-b-none rounded-t-3xl p-3.5 sm:h-[88dvh] sm:max-h-[780px] sm:rounded-2xl sm:p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-vt-line pb-3">
@@ -879,12 +879,12 @@ export function EditVehicleModal({
 
   return (
     <div
-      className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[1100] flex items-end justify-center bg-black/55 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <form
         onSubmit={handleSave}
-        className="vt-card max-h-[92vh] w-full max-w-lg space-y-3 overflow-y-auto p-5"
+        className="vt-card pb-safe max-h-[92dvh] w-full max-w-lg space-y-3 overflow-y-auto rounded-b-none rounded-t-3xl p-4 sm:rounded-2xl sm:p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-vt-line pb-2.5">
@@ -1204,8 +1204,8 @@ export function EditVehicleModal({
 /* 6. TrackoBit-Style Broadcast Announcement Pop-up */
 export function AnnouncementModal({ ann, onClose }: { ann: Announcement; onClose: () => void }) {
   return (
-    <div className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" onClick={onClose}>
-      <div className="vt-card w-full max-w-md overflow-hidden" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-[1100] flex items-end justify-center bg-black/50 p-0 backdrop-blur-sm sm:items-center sm:p-4" onClick={onClose}>
+      <div className="vt-card pb-safe max-h-[90dvh] w-full max-w-md overflow-hidden rounded-b-none rounded-t-3xl sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="bg-gradient-to-r from-vt-green to-vt-orange p-4 text-white">
           <div className="text-[10px] font-extrabold uppercase tracking-wider opacity-90">VandeTrack Broadcast</div>
           <h3 className="mt-1 font-display text-lg font-bold">{ann.title}</h3>

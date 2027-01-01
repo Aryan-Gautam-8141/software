@@ -17,7 +17,7 @@ export type TelemetrySource = 'HARDWARE' | 'TRACCAR' | 'SIMULATOR' | 'TEST';
 export interface TelemetryInput {
   imei: string;
   source: TelemetrySource;
-  protocol?: 'AIS140' | 'GT06';
+  protocol?: 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103';
   remoteIp?: string;
   lat: number;
   lng: number;

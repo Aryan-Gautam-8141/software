@@ -119,7 +119,7 @@ export const ChangePasswordSchema = z.object({
 });
 
 export const SimulatePacketSchema = z.object({
-  protocol: z.enum(['AIS140', 'GT06']).default('AIS140'),
+  protocol: z.enum(['AIS140', 'GT06', 'TELTONIKA', 'TK103']).default('AIS140'),
   imei: z.string().trim().regex(/^\d{15}$/, 'IMEI must be exactly 15 digits'),
   lat: z.number().finite().min(-90).max(90),
   lng: z.number().finite().min(-180).max(180),
@@ -162,7 +162,7 @@ export const CreateDeviceStockSchema = z.object({
     .trim()
     .regex(/^\d{15}$/, 'IMEI must be exactly 15 numeric digits')
     .refine((v) => !/^0{15}$/.test(v), 'IMEI cannot be all zeros'),
-  protocol: z.enum(['AIS140', 'GT06']).default('AIS140'),
+  protocol: z.enum(['AIS140', 'GT06', 'TELTONIKA', 'TK103']).default('AIS140'),
   deviceModel: z.string().trim().max(60).optional(),
   vtsNumber: OptionalVtsSchema,
   iccid: OptionalIccidSchema,
@@ -179,7 +179,7 @@ export const CreateDeviceStockSchema = z.object({
 
 export const UpdateDeviceStockSchema = z.object({
   tenantId: z.string().trim().optional(),
-  protocol: z.enum(['AIS140', 'GT06']).optional(),
+  protocol: z.enum(['AIS140', 'GT06', 'TELTONIKA', 'TK103']).optional(),
   deviceModel: z.string().trim().max(60).optional(),
   vtsNumber: z.union([z.literal(''), OptionalVtsSchema]).optional(),
   iccid: z.union([z.literal(''), OptionalIccidSchema]).optional(),
@@ -206,7 +206,7 @@ export const CreateVehicleSchema = z
       .regex(/^\d{15}$/, 'IMEI must be exactly 15 digits')
       .refine((v) => !/^0{15}$/.test(v), 'IMEI cannot be all zeros'),
     vtsNumber: OptionalVtsSchema,
-    protocol: z.enum(['AIS140', 'GT06', 'OBD', 'DASHCAM']).optional(),
+    protocol: z.enum(['AIS140', 'GT06', 'OBD', 'DASHCAM', 'TELTONIKA', 'TK103']).optional(),
     deviceModel: z.string().trim().max(60).optional(),
     isAis140: z.boolean().optional(),
     hasNavic: z.boolean().optional(),
@@ -304,7 +304,7 @@ export const UpdateVehicleSchema = z.object({
   secondarySimProvider: z.enum(['Airtel IoT', 'Jio', 'Vi', 'BSNL']).optional(),
   secondarySimApn: z.union([z.literal(''), OptionalApnSchema]).optional(),
   vtsNumber: z.string().trim().max(32).optional(),
-  protocol: z.enum(['AIS140', 'GT06', 'OBD', 'DASHCAM']).optional(),
+  protocol: z.enum(['AIS140', 'GT06', 'OBD', 'DASHCAM', 'TELTONIKA', 'TK103']).optional(),
   deviceModel: z.string().trim().max(60).optional(),
   isAis140: z.boolean().optional(),
   hasNavic: z.boolean().optional(),

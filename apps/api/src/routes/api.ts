@@ -664,19 +664,19 @@ export function createApiRouter(io: SocketServer) {
 
     // Enforce hardware protocol coherence & inherit missing metadata from paired stock device
     const resolvedProtocol = b.protocol || existingStock?.protocol || (b.isAis140 ? 'AIS140' : 'GT06');
-    if (resolvedProtocol === 'GT06' && (b.isAis140 === true || b.hasNavic === true)) {
+    if (resolvedProtocol !== 'AIS140' && (b.isAis140 === true || b.hasNavic === true)) {
       return res.status(400).json({
-        error: 'GT06 protocol (TCP :5023) cannot be marked as AIS-140 Certified or IRNSS/NavIC.',
+        error: `${resolvedProtocol} protocol cannot be marked as AIS-140 Certified or IRNSS/NavIC.`,
       });
     }
     const isAis140 =
       resolvedProtocol === 'AIS140'
         ? (b.isAis140 ?? existingStock?.isAis140 ?? true)
-        : Boolean(resolvedProtocol !== 'GT06' && b.isAis140);
+        : Boolean(!['GT06', 'TELTONIKA', 'TK103'].includes(resolvedProtocol) && b.isAis140);
     const hasNavic =
       resolvedProtocol === 'AIS140'
         ? (b.hasNavic ?? existingStock?.hasNavic ?? isAis140)
-        : Boolean(resolvedProtocol !== 'GT06' && isAis140 && b.hasNavic);
+        : Boolean(!['GT06', 'TELTONIKA', 'TK103'].includes(resolvedProtocol) && isAis140 && b.hasNavic);
 
     const resolvedVts = b.vtsNumber ?? existingStock?.vtsNumber;
     if (resolvedVts) {
@@ -971,7 +971,7 @@ export function createApiRouter(io: SocketServer) {
         pairedDev.secondarySimApn = v.secondarySimApn;
         if (b.vtsNumber !== undefined) pairedDev.vtsNumber = v.vtsNumber || undefined;
         if (b.deviceModel !== undefined) pairedDev.deviceModel = v.deviceModel;
-        if (b.protocol === 'AIS140' || b.protocol === 'GT06') pairedDev.protocol = b.protocol;
+        if (b.protocol === 'AIS140' || b.protocol === 'GT06' || b.protocol === 'TELTONIKA' || b.protocol === 'TK103') pairedDev.protocol = b.protocol;
         if (b.isAis140 !== undefined) pairedDev.isAis140 = b.isAis140;
         if (b.hasNavic !== undefined) pairedDev.hasNavic = b.hasNavic;
       }
@@ -1071,12 +1071,12 @@ export function createApiRouter(io: SocketServer) {
         return;
       }
       const bulkProto = b.protocol || bulkStocked?.protocol || (b.isAis140 ? 'AIS140' : 'GT06');
-      if (bulkProto === 'GT06' && (b.isAis140 === true || b.hasNavic === true)) {
-        errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: 'GT06 cannot enable AIS-140 / NavIC' });
+      if (bulkProto !== 'AIS140' && (b.isAis140 === true || b.hasNavic === true)) {
+        errors.push({ row: idx + 1, imei: b.imei, regNumber: regNorm, error: `${bulkProto} cannot enable AIS-140 / NavIC` });
         return;
       }
       const isAis140 =
-        bulkProto === 'AIS140' ? (b.isAis140 ?? bulkStocked?.isAis140 ?? true) : Boolean(bulkProto !== 'GT06' && b.isAis140);
+        bulkProto === 'AIS140' ? (b.isAis140 ?? bulkStocked?.isAis140 ?? true) : Boolean(!['GT06', 'TELTONIKA', 'TK103'].includes(bulkProto) && b.isAis140);
       const bulkNavic =
         bulkProto === 'AIS140' ? (b.hasNavic ?? bulkStocked?.hasNavic ?? isAis140) : false;
       const bulkSimProvider = b.simProvider || bulkStocked?.simProvider || 'Airtel IoT';
@@ -1198,10 +1198,10 @@ export function createApiRouter(io: SocketServer) {
         error: `Cannot assign hardware to suspended account "${targetTenant.name}". Activate the account first.`,
       });
     }
-    // Enforce hardware protocol coherence (GT06 on :5023 cannot be AIS-140 Dual-IP / NavIC)
-    if (b.protocol === 'GT06' && (b.isAis140 === true || b.hasNavic === true)) {
+    // Enforce hardware protocol coherence (non-AIS140 protocols cannot be AIS-140 Dual-IP / NavIC)
+    if (b.protocol && b.protocol !== 'AIS140' && (b.isAis140 === true || b.hasNavic === true)) {
       return res.status(400).json({
-        error: 'GT06 protocol (TCP :5023) cannot be marked as AIS-140 Certified or IRNSS/NavIC. Switch protocol to AIS-140.',
+        error: `${b.protocol} protocol cannot be marked as AIS-140 Certified or IRNSS/NavIC. Switch protocol to AIS-140.`,
       });
     }
     const isAis140 = b.protocol === 'AIS140' ? (b.isAis140 ?? true) : false;
@@ -1319,7 +1319,7 @@ export function createApiRouter(io: SocketServer) {
     }
     const nextProtocol = b.protocol ?? dev.protocol;
     const nextIsAis140 =
-      nextProtocol === 'GT06'
+      nextProtocol !== 'AIS140'
         ? b.isAis140 === true
           ? true
           : false
@@ -1327,16 +1327,16 @@ export function createApiRouter(io: SocketServer) {
           ? b.isAis140
           : dev.isAis140;
     const nextHasNavic =
-      nextProtocol === 'GT06'
+      nextProtocol !== 'AIS140'
         ? b.hasNavic === true
           ? true
           : false
         : b.hasNavic !== undefined
           ? b.hasNavic
           : dev.hasNavic;
-    if (nextProtocol === 'GT06' && (nextIsAis140 || nextHasNavic)) {
+    if (nextProtocol !== 'AIS140' && (nextIsAis140 || nextHasNavic)) {
       return res.status(400).json({
-        error: 'GT06 protocol (TCP :5023) cannot enable AIS-140 Dual-IP or IRNSS/NavIC.',
+        error: `${nextProtocol} protocol cannot enable AIS-140 Dual-IP or IRNSS/NavIC.`,
       });
     }
     const nextSos = b.sosCount !== undefined ? b.sosCount : dev.sosCount;
@@ -3893,7 +3893,7 @@ export function createApiRouter(io: SocketServer) {
       groupName: 'Newly Onboarded',
       imei,
       protocol,
-      deviceModel: isAis140 ? 'VandeTrack VT-140 (AIS-140)' : 'Concox GT06N',
+      deviceModel: protocol === 'AIS140' ? 'VandeTrack VT-140 (AIS-140)' : protocol === 'TELTONIKA' ? 'Teltonika FMB120' : protocol === 'TK103' ? 'Coban TK103' : 'Concox GT06N',
       isAis140,
       hasNavic: isAis140,
       hasRealHardwareStream: Boolean(pending),

@@ -1,12 +1,13 @@
 /**
  * Byte-accurate, TCP-stream-framed GPS protocol parsers for VandeTrack:
- *   1. AIS-140 / VandeTrack VT-140 / NavIC ($LGN, $HEL, $PVT, $NMP, $EPB + $GPRMC/$GNRMC)
- *   2. Concox / GT06 / Wetrack Binary (0x7878 & 0x7979: Login, Heartbeat, Location, Alarm)
- *
- * Strictly zero Teltonika or TK103 dependencies.
+ *   1. AIS-140 / VandeTrack VT-140 / NavIC ($LGN, $HEL, $PVT, $NMP, $EPB + $GPRMC/$GNRMC) — primary
+ *   2. Concox / GT06 / Wetrack Binary (0x7878 & 0x7979: Login, Heartbeat, Location, Alarm) — primary
+ *   3. Teltonika Codec 8/8E AVL (optional compat listener, ported 2026-12-30 from
+ *      devrana778410-arch/vandetrack-portal `server/gps/parsers.js` — see docs/07 Phase 2)
+ *   4. Coban / TK103 ASCII (optional compat listener, same portal source)
  */
 
-export type SupportedProtocol = 'AIS140' | 'GT06';
+export type SupportedProtocol = 'AIS140' | 'GT06' | 'TELTONIKA' | 'TK103';
 
 export interface ParsedFrame {
   protocol: SupportedProtocol;
@@ -562,4 +563,218 @@ export function parseAis140Line(line: string): ParsedFrame | null {
     note: `AIS-140 ${header} logged`,
     rawText: clean,
   };
+}
+
+// ── Teltonika Codec 8/8E — optional compat listener ──────────────────────────
+// Ported 2026-12-30 from devrana778410-arch/vandetrack-portal
+// `server/gps/parsers.js` (readTeltonikaIoAndAdvance / parseTeltonikaBinary),
+// adapted to this repo's ParsedFrame shape. AIS-140/GT06 remain primary.
+
+function readTeltonikaIoAndAdvance(
+  buf: Buffer,
+  startPos: number,
+  limit: number,
+  codec: number
+): { nextPos: number; ignition?: boolean } {
+  let ignition: boolean | undefined;
+  const is8e = codec === 0x8e;
+  const idBytes = is8e ? 2 : 1;
+  const countBytes = is8e ? 2 : 1;
+  let pos = startPos;
+
+  if (pos + idBytes * 2 > limit) return { nextPos: limit, ignition };
+  pos += idBytes * 2; // eventIoId + totalIoCount
+
+  for (const valSize of [1, 2, 4, 8]) {
+    if (pos + countBytes > limit) return { nextPos: limit, ignition };
+    const n = is8e ? buf.readUInt16BE(pos) : buf[pos];
+    pos += countBytes;
+    for (let k = 0; k < n; k++) {
+      if (pos + idBytes + valSize > limit) return { nextPos: limit, ignition };
+      const ioId = is8e ? buf.readUInt16BE(pos) : buf[pos];
+      if (ioId === 239 && valSize === 1) {
+        ignition = buf[pos + idBytes] ? true : false;
+      }
+      pos += idBytes + valSize;
+    }
+  }
+
+  if (is8e && pos + 2 <= limit) {
+    const nx = buf.readUInt16BE(pos);
+    pos += 2;
+    for (let k = 0; k < nx; k++) {
+      if (pos + 4 > limit) return { nextPos: limit, ignition };
+      const ioLen = buf.readUInt16BE(pos + 2);
+      pos += 4 + ioLen;
+    }
+  }
+
+  return { nextPos: pos, ignition };
+}
+
+/**
+ * Parse one Teltonika frame.
+ * Handshake: 2-byte BE IMEI length (15) + ASCII IMEI -> LOGIN, ack 0x01.
+ * AVL data: 4-byte zero preamble + 4-byte data length + CodecID (0x08/0x8E) + AVL count + records.
+ * Returns one ParsedFrame per AVL record (ackBuf count on the last record only), or [] if invalid.
+ */
+export function parseTeltonikaPacket(buf: Buffer): ParsedFrame[] {
+  if (!buf) return [];
+  // Handshake: IMEI packet
+  if (buf.length >= 17 && buf.readUInt16BE(0) === 15) {
+    const maybeImei = buf.subarray(2, 17).toString('ascii');
+    if (/^\d{15}$/.test(maybeImei)) {
+      return [{
+        protocol: 'TELTONIKA',
+        kind: 'LOGIN',
+        imei: maybeImei,
+        ackBuf: Buffer.from([0x01]),
+        rawHex: buf.subarray(0, 17).toString('hex').toUpperCase(),
+      }];
+    }
+  }
+
+  // AVL data packet
+  if (buf.length >= 25 && buf.readUInt32BE(0) === 0) {
+    const dataLen = buf.readUInt32BE(4);
+    const frameEnd = Math.min(buf.length, 12 + dataLen);
+    const codec = buf[8];
+    const is8e = codec === 0x8e;
+    const count = is8e ? buf.readUInt16BE(9) : buf[9];
+    if ((codec === 0x08 || codec === 0x8e) && count >= 1) {
+      const ackBuf = Buffer.alloc(4);
+      ackBuf.writeUInt32BE(count, 0);
+
+      const records: ParsedFrame[] = [];
+      let pos = is8e ? 11 : 10;
+      const limit = frameEnd > 12 ? frameEnd - 5 : buf.length; // exclude recordCount2 + CRC(4)
+      for (let i = 0; i < count && pos + 24 <= buf.length; i++) {
+        const tsMs = Number(buf.readBigUInt64BE(pos));
+        const packetTime = tsMs > 1_000_000_000_000 && tsMs < 3_000_000_000_000
+          ? new Date(tsMs).toISOString()
+          : undefined;
+        const lngRaw = buf.readInt32BE(pos + 9);
+        const latRaw = buf.readInt32BE(pos + 13);
+        const direction = buf.readUInt16BE(pos + 19);
+        const sats = buf[pos + 21];
+        const speed = buf.readUInt16BE(pos + 22);
+        const { nextPos, ignition: ioIgn } = readTeltonikaIoAndAdvance(buf, pos + 24, limit + 1, codec);
+        pos = nextPos;
+
+        records.push({
+          protocol: 'TELTONIKA',
+          kind: 'POSITION',
+          lat: latRaw / 1e7,
+          lng: lngRaw / 1e7,
+          speedKmph: speed,
+          heading: direction % 360,
+          satellites: sats,
+          ignition: ioIgn !== undefined ? ioIgn : speed > 0,
+          gpsValid: sats > 0,
+          recordedAt: packetTime,
+          rawHex: buf.subarray(0, Math.min(buf.length, 64)).toString('hex').toUpperCase(),
+          ...(i === count - 1 ? { ackBuf } : {}),
+        });
+      }
+
+      if (records.length > 0 && !records[records.length - 1].ackBuf) {
+        records[records.length - 1].ackBuf = ackBuf;
+      }
+      return records;
+    }
+  }
+  return [];
+}
+
+/** Extract complete Teltonika frames (IMEI handshake + AVL packets) from a TCP stream buffer. */
+export function extractTeltonikaFrames(buffer: Buffer): { frames: ParsedFrame[]; remainder: Buffer } {
+  const frames: ParsedFrame[] = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const remaining = buffer.length - offset;
+    if (remaining < 2) break;
+    // IMEI handshake packet (17 bytes)
+    if (buffer.readUInt16BE(offset) === 15) {
+      if (remaining < 17) break; // wait for the rest of the handshake
+      const parsed = parseTeltonikaPacket(buffer.subarray(offset, offset + 17));
+      if (parsed.length > 0) {
+        frames.push(...parsed);
+        offset += 17;
+        continue;
+      }
+    }
+    // AVL data packet (4-byte zero preamble + 4-byte length)
+    if (remaining >= 8 && buffer.readUInt32BE(offset) === 0) {
+      const dataLen = buffer.readUInt32BE(offset + 4);
+      if (dataLen <= 0 || dataLen > 65536) {
+        offset += 1; // resync past a bogus preamble
+        continue;
+      }
+      const totalLen = 12 + dataLen;
+      if (remaining < totalLen) break; // wait for the rest of the AVL packet
+      const parsed = parseTeltonikaPacket(buffer.subarray(offset, offset + totalLen));
+      if (parsed.length > 0) frames.push(...parsed);
+      offset += totalLen;
+      continue;
+    }
+    offset += 1; // resync: skip one garbage byte
+  }
+  return { frames, remainder: buffer.subarray(offset) };
+}
+
+// ── Coban / TK103 ASCII — optional compat listener ───────────────────────────
+// Ported 2026-12-30 from vandetrack-portal `parseCobanTk103`, adapted to ParsedFrame.
+
+export function parseTk103Line(line: string): ParsedFrame | null {
+  const clean = line.trim().replace(/;$/, '');
+  if (!clean) return null;
+  if (clean.startsWith('##,imei:')) {
+    const m = clean.match(/imei:(\d{10,20})/i);
+    if (!m) return null;
+    return { protocol: 'TK103', kind: 'LOGIN', imei: m[1], ack: 'LOAD', rawText: clean };
+  }
+  if (/^\d{10,20}$/.test(clean)) {
+    return { protocol: 'TK103', kind: 'HEARTBEAT', imei: clean, ack: 'ON', rawText: clean };
+  }
+  if (clean.includes('imei:')) {
+    const parts = clean.split(',');
+    const m = clean.match(/imei:(\d{10,20})/i);
+    if (!m) return null;
+    const imei = m[1];
+    const aIdx = parts.findIndex((p) => p.trim() === 'A' || p.trim() === 'V');
+    if (aIdx >= 0 && parts.length >= aIdx + 6) {
+      const lat = parseCoord(parts[aIdx + 1], parts[aIdx + 2], 90);
+      const lng = parseCoord(parts[aIdx + 3], parts[aIdx + 4], 180);
+      const knots = Number(parts[aIdx + 5]);
+      const speedKmph = Number.isFinite(knots) ? Number((knots * 1.852).toFixed(1)) : 0;
+      const dirRaw = Number(parts[aIdx + 6]);
+      const heading = Number.isFinite(dirRaw) ? Math.round(dirRaw) % 360 : undefined;
+      const accOn = parts.some((p) => p.toLowerCase().includes('acc on'));
+      if (lat !== null && lng !== null) {
+        return {
+          protocol: 'TK103',
+          kind: 'POSITION',
+          imei,
+          lat,
+          lng,
+          speedKmph,
+          heading,
+          ignition: accOn ? true : speedKmph > 1,
+          gpsValid: parts[aIdx].trim() === 'A',
+          ack: 'ON',
+          rawText: clean,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+/** Extract complete TK103 frames (';'-terminated ASCII packets) from a TCP stream buffer. */
+export function extractTk103Frames(buffer: Buffer): { lines: string[]; remainder: Buffer } {
+  const text = buffer.toString('utf8');
+  const parts = text.split(';');
+  const remainderStr = parts.pop() || '';
+  const lines = parts.map((l) => l.trim()).filter(Boolean);
+  return { lines, remainder: Buffer.from(remainderStr, 'utf8') };
 }

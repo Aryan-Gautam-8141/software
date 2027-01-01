@@ -1101,7 +1101,7 @@ export default function LiveMap({
       <div ref={containerRef} className="h-full w-full" />
 
       {/* Left Floating Vertical Map Toolbar */}
-      <div className="no-print absolute left-3 top-3 z-[400] flex flex-col gap-2">
+      <div className="no-print absolute left-2.5 top-2.5 z-[400] flex flex-col gap-1.5 sm:left-3 sm:top-3 sm:gap-2">
         <button
           type="button"
           onClick={() => setSatellite((s) => !s)}
@@ -1163,7 +1163,7 @@ export default function LiveMap({
       </div>
 
       {/* Bottom-Right Recenter + Zoom Controls (spaced cleanly above Leaflet attribution bar) */}
-      <div className="no-print absolute bottom-20 right-3 z-[400] flex flex-col gap-1.5 md:bottom-8">
+      <div className="no-print absolute bottom-20 right-2.5 z-[400] flex flex-col gap-1.5 md:bottom-8 md:right-3">
         <button
           type="button"
           onClick={handleFitAll}
@@ -1195,9 +1195,10 @@ export default function LiveMap({
 
       {/* Direct Vehicle Search Bar + One-Click "+ Add GeoFence" Button + Interactive Status Filter Legend */}
       {!playbackVehicle && !geofencePickerMode && (
-        <div className="no-print pointer-events-none absolute left-14 right-3 top-3 z-[420] flex flex-wrap items-start gap-2">
-          <div className="pointer-events-auto relative w-full max-w-[250px]">
-            <div className="flex items-center gap-1.5 rounded-full border border-vt-line bg-vt-card/95 px-3 py-1.5 shadow-md backdrop-blur">
+        <div className="no-print pointer-events-none absolute left-[52px] right-2.5 top-2.5 z-[420] flex flex-col gap-1.5 sm:left-14 sm:right-3 sm:top-3 md:flex-row md:flex-wrap md:items-start md:gap-2">
+          <div className="flex items-center gap-1.5 md:contents">
+            <div className="pointer-events-auto relative min-w-0 flex-1 md:w-full md:max-w-[250px] md:flex-none">
+            <div className="flex items-center gap-1.5 rounded-full border border-vt-line bg-vt-card/95 px-2.5 py-1.5 shadow-md backdrop-blur sm:px-3">
               <Search className="h-3.5 w-3.5 shrink-0 text-vt-muted" />
               <input
                 aria-label="Search vehicle on map"
@@ -1212,7 +1213,7 @@ export default function LiveMap({
                   }
                 }}
                 placeholder="Search vehicle number..."
-                className="w-full bg-transparent text-xs font-semibold text-vt-ink placeholder:text-vt-muted focus:outline-none"
+                className="w-full min-w-0 bg-transparent text-xs font-semibold text-vt-ink placeholder:text-vt-muted focus:outline-none"
               />
               {mapSearch && (
                 <button type="button" onClick={() => setMapSearch('')} aria-label="Clear vehicle search">
@@ -1265,24 +1266,27 @@ export default function LiveMap({
                 setSearchFocused(false);
                 onStartQuickGeofence?.();
               }}
-              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-vt-orange px-3.5 py-2 text-xs font-extrabold text-white shadow-md transition hover:bg-vt-orange2"
+              className="pointer-events-auto inline-flex shrink-0 items-center gap-1 rounded-full bg-vt-orange px-2.5 py-1.5 text-[11px] font-extrabold text-white shadow-md transition hover:bg-vt-orange2 sm:px-3.5 sm:py-2 sm:text-xs"
               title="Click a location or vehicle on the map to create a GeoFence"
             >
-              <MapPin className="h-3.5 w-3.5" /> + Add GeoFence
+              <MapPin className="h-3.5 w-3.5" />
+              <span className="sm:hidden">+ Fence</span>
+              <span className="hidden sm:inline">+ Add GeoFence</span>
             </button>
           ) : (
-            <div className="pointer-events-auto flex items-center gap-2 rounded-full border-2 border-vt-orange bg-vt-card/95 px-3.5 py-1.5 text-xs font-bold text-vt-ink shadow-xl backdrop-blur">
-              <MapPin className="h-4 w-4 animate-bounce text-vt-orange" />
-              <span>Tap anywhere on map (or a vehicle) to place GeoFence</span>
+            <div className="pointer-events-auto flex items-center gap-2 rounded-full border-2 border-vt-orange bg-vt-card/95 px-3 py-1.5 text-[11px] font-bold text-vt-ink shadow-xl backdrop-blur sm:px-3.5 sm:text-xs">
+              <MapPin className="h-3.5 w-3.5 shrink-0 animate-bounce text-vt-orange sm:h-4 sm:w-4" />
+              <span className="truncate">Tap map to place GeoFence</span>
               <button
                 type="button"
                 onClick={() => setQuickPinMode(false)}
-                className="ml-1 rounded-full bg-red-600/10 px-2 py-0.5 text-[10px] font-bold text-red-600 hover:bg-red-600/20"
+                className="ml-1 shrink-0 rounded-full bg-red-600/10 px-2 py-0.5 text-[10px] font-bold text-red-600 hover:bg-red-600/20"
               >
                 Cancel
               </button>
             </div>
           )}
+          </div>
 
           {!quickPinMode && (
             <div className="pointer-events-auto ml-auto hidden items-center gap-1 rounded-full border border-vt-line bg-vt-card/95 p-1 text-[11px] font-bold shadow-md backdrop-blur md:flex">
@@ -1359,7 +1363,7 @@ export default function LiveMap({
 
       {/* GeoFence Picker Overlay */}
       {geofencePickerMode && (
-        <div className="no-print absolute left-14 right-3 top-3 z-[450] mx-auto max-w-lg rounded-2xl border-2 border-vt-orange bg-vt-card/95 p-3 shadow-2xl backdrop-blur">
+        <div className="no-print absolute left-[52px] right-2.5 top-2.5 z-[450] sm:left-14 sm:right-3 sm:top-3 mx-auto max-w-lg rounded-2xl border-2 border-vt-orange bg-vt-card/95 p-3 shadow-2xl backdrop-blur">
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs font-extrabold text-vt-ink">Pick GeoFence Center on Map</div>
             <button
